@@ -6,15 +6,16 @@
 ## 1. Tóm tắt để tiếp tục nhanh
 
 - **Sản phẩm:** Tyrant Engine — MCP orchestrator cục bộ cho coding agent; Tyrant không gọi model/API model thay host.
-- **Working tree Git hợp lệ đang dùng:** D:\Working\Tyrant-Engine-vault-setup. Đây là linked worktree của common Git directory tại D:\Working\Tyrant-Engine\.git; không phải một repo/remote độc lập.
+- **Repo duy nhất đang dùng:** `D:\Working\Tyrant-Engine`, checkout sạch từ GitHub `main` ngày 2026-11-29. Từ đây mọi source change phải làm trong repo này.
 - **Remote:** https://github.com/thienty1207/Tyranitar.git; GitHub default branch là main.
-- **Branch đang checkout:** feat/vault-setup.
-- **Commit gần nhất đã commit:** da9ffa67aacf1832af53f9405621187a2831fb02 (fix: show the current setup workflow after install, 2026-11-22).
+- **Branch đang checkout:** `main`.
+- **HEAD/main đã push:** `373d533873e9f9d584034c6da5d0e5a2b1da67eb` (`fix: bundle AI-Memory contract for host adapters`). Remote `main` đã được đối chiếu cùng SHA.
 - **Package version trong source:** 0.1.1.
-- **GitHub sync lần cuối được đối chiếu trong phiên:** main và feat/vault-setup cùng ở da9ffa67... (2026-11-29). Bản sửa command hook mới nhất ở working tree **chưa commit/push**.
-- **Working tree đang có 3 file sửa và 1 file test mới:** integrations/command-hook.js, src/providers/ai-memory-tool-contract.ts, tsconfig.json, tests/command-hook-bundle.test.ts.
+- **Bản sửa command hook đã commit/push:** contract JSON được bundle tĩnh; `resolveJsonModule` bật; thêm regression test chạy bundle từ thư mục ngoài package.
+- **Working tree:** các file được Git theo dõi sạch ngay sau clone/push. `AGENTS.md`, `.baron`, `.superpowers`, `docs/baron` là cấu hình/trạng thái local bị `.gitignore` loại trừ, đã khôi phục tại root canonical và không được push.
 - **Việc đang dang dở:** đã sửa lỗi Codex command hook không tự chạy khi bundle được đặt ngoài thư mục Tyrant, nhưng chưa hoàn tất smoke test handoff Codex → phiên DSH mới. DSH preflight chạy thành công; báo cáo DSH không có handoff/source task ID.
 - **Không được kết luận đã release hoặc đã pass cross-host continuity.** Các spec có phần lớn code và fixture coverage, nhưng live host/lifecycle acceptance còn một phần thiếu.
+- **Release caveat:** GitHub release/tag `v0.1.1` hiện có vẫn trỏ tới commit `5cdf1aa5a8d492d48feb2f5e7d43a1a91161d92` (2026-11-20), và installer assets của release đó chưa được rebuild từ `main` mới. Push `main` không cập nhật asset đã phát hành; không retag/ghi đè `v0.1.1` khi chưa có quyết định version mới.
 
 ## 2. Vì sao có CURRENT.md
 
@@ -28,7 +29,7 @@ Mục tiêu là để một AI ở phiên Codex, DSH hoặc host khác khởi đ
 4. Spec và report acceptance có ngày.
 5. CURRENT.md, ai-memory, handoff và checkpoint lịch sử — dùng làm manh mối, phải kiểm chứng.
 
-Trong working copy kiểm tra ngày 2026-11-29, root AGENTS.md không có mặt; .gitignore loại /AGENTS.md khỏi Git. spec/README.md vẫn ghi “Draft for owner review”, dù các file SPEC-01…08 ghi nhiều phần đã triển khai. Đây là độ lệch tài liệu cần lưu ý; đừng suy ra rằng toàn bộ product chưa làm hoặc đã release chỉ từ dòng đó.
+Trong canonical checkout kiểm tra ngày 2026-11-29, `AGENTS.md` có mặt do được khôi phục từ local state cũ; `.gitignore` loại `/AGENTS.md` khỏi Git nên đây không phải file được publish. `spec/README.md` vẫn ghi “Draft for owner review”, dù các file SPEC-01…08 ghi nhiều phần đã triển khai. Đây là độ lệch tài liệu cần lưu ý; đừng suy ra rằng toàn bộ product chưa làm hoặc đã release chỉ từ dòng đó.
 
 ## 3. Mục tiêu và ranh giới sản phẩm
 
@@ -163,28 +164,30 @@ Bundle hook được copy vào project (.tyrant/adapters/command-hook.js) nhưng
 3. integrations/command-hook.js: regenerate Bun bundle để chứa contract cần thiết, không lệ thuộc vendor/ ở project.
 4. tests/command-hook-bundle.test.ts: build bundle, copy/execute từ temp directory ngoài Tyrant package và xác nhận import không phát stdout/stderr, thoát code 0.
 
-### Kiểm chứng đã ghi nhận trong phiên sửa lỗi trước
+### Kiểm chứng mới nhất trước khi push source commit 373d533
 
-- Regression test được chạy trước implementation và tái hiện lỗi ENOENT; sau thay đổi test pass.
-- bun run build:command-hook pass.
-- Full suite được ghi nhận 222 passed; bun run typecheck pass.
-- Sau đó Codex CLI smoke tự chèn preflight thành công; user-provided DSH smoke cũng thấy preflight và hai provider ready.
-- **Các lệnh trên không chạy lại khi viết CURRENT.md (2026-11-29).** Đây là bằng chứng trong phiên sửa trước, không phải kết quả verification mới hôm nay.
+- `bun test`: 222 passed, 0 failed, 1,539 expectations, 23 test files.
+- `bun run typecheck`: pass.
+- `bun run build:integrations`: pass cho command-hook, DSH, OpenCode bundles.
+- `git diff --check`: pass trước commit.
+- Regression test chạy bundle từ temp directory ngoài Tyrant package để chặn lỗi ENOENT cũ.
+- Đây là kết quả chạy trước khi commit source fix ngày 2026-11-29; lần đồng bộ repo sau đó chỉ clone đúng `main` và khôi phục local ignored state, không thay source.
 - Smoke DSH hiện tại vẫn không có handoff source ID. Bundle fix đóng lỗi module resolution, nhưng không đóng acceptance cross-host lifecycle.
-- Ghi chú phiên trước còn cho biết bundle cài tại %LOCALAPPDATA%\Tyrant\versions\0.1.1\integrations\command-hook.js đã được cập nhật cục bộ và adapter project được managed-upgrade; bản cũ được giữ ở %TEMP%\tyrant-command-hook-0.1.1-before-bundle-fix.js. Đây là lịch sử thao tác, chưa được kiểm tra lại ngày 2026-11-29; xác nhận file/hash và adapter project trước khi kết luận bản cài đang chạy đúng.
+- Ghi chú lịch sử nói bundle cài tại `%LOCALAPPDATA%\Tyrant\versions\0.1.1\integrations\command-hook.js` từng được cập nhật cục bộ; chưa xác minh lại hash trong lần hợp nhất repo này. Không dùng ghi chú đó để kết luận installer release `v0.1.1` đã chứa fix.
 
 ## 10. GitHub và working tree
 
-Repo hợp lệ được dùng trong lần kiểm tra này là D:\Working\Tyrant-Engine-vault-setup. Tại thời điểm kiểm tra:
+Repo canonical được đồng bộ ngày 2026-11-29:
 
-- Local branch feat/vault-setup tracking origin/feat/vault-setup.
-- Local HEAD và remote main/feat/vault-setup đều da9ffa67aacf1832af53f9405621187a2831fb02.
-- Working tree dirty đúng các file nêu tại mục 1; chúng chưa có commit, vì vậy GitHub chưa có hook bundle fix mới này.
-- D:\Working\Tyrant-Engine không phải repo khác: đó là đường dẫn worktree gốc được ghi trong common Git metadata. Tuy nhiên git worktree list --porcelain báo HEAD toàn số 0 (0000000000000000000000000000000000000000), detached; các lệnh git tại chính thư mục đó thất bại. Nội dung source ở đó cũng khác working tree feat/vault-setup. Hiện chỉ D:\Working\Tyrant-Engine-vault-setup mở được như working tree và đang mang các thay đổi mới.
-- CURRENT.md hiện chỉ nằm trong root D:\Working\Tyrant-Engine-vault-setup; chưa có trong D:\Working\Tyrant-Engine. Vì root worktree kia đang lỗi, không copy/sửa Git metadata hoặc đồng bộ source vào đó một cách mù quáng.
-- Không có commit/tag/release mới nào được tạo trong lần viết file này.
+- `D:\Working\Tyrant-Engine` là checkout duy nhất đang dùng, branch `main`, remote `https://github.com/thienty1207/Tyranitar.git`.
+- Source commit `373d533873e9f9d584034c6da5d0e5a2b1da67eb` đã push lên `origin/main`; `git ls-remote origin refs/heads/main` đã trả cùng SHA.
+- `feat/vault-setup` đã bị xóa khỏi GitHub sau khi xác nhận commit cũ của nó là ancestor của `main`.
+- Linked worktree `D:\Working\Tyrant-Engine-vault-setup` đã được gỡ và `Test-Path` xác nhận không còn.
+- Root cũ bị hỏng trước khi hợp nhất. Source cũ hiện còn trong `D:\Working\Tyrant-Engine.pre-consolidation-20261129` như bản lưu dự phòng; root canonical đã được clone mới từ `main` và local ignored state được khôi phục. Lớp duyệt thao tác đã chặn việc xóa bản dự phòng, nên giữ nguyên; không dùng nó để phát triển hoặc chạy source. Đây không phải repo chuẩn.
+- Local Baron check khi khôi phục state chưa thành công: `baron capability check` báo thiếu project config; `baron context` báo project ID đang bound tới Vault capsule identity khác dưới `D:\Working\Baron-Vault\Projects\tyrant-engine--...`. Chưa re-init hay sửa binding Baron.
+- `CURRENT.md` được cập nhật tiếp trong commit tài liệu sau source commit; release/tag `v0.1.1` không bị sửa hay retag.
 
-Trước commit/push tương lai: kiểm tra git status, review từng diff (kể cả generated bundle), chạy lại regression/full suite/typecheck/build theo phạm vi thay đổi, rồi xác nhận GitHub default branch main có SHA mong muốn. Không bỏ dirty changes, reset, checkout đè, hoặc push nhầm branch.
+Trước mỗi thay đổi/push tiếp theo: xác nhận `git rev-parse --show-toplevel`, `git status`, review diff, chạy checks theo phạm vi thay đổi, commit rồi push rõ `HEAD:refs/heads/main`, và xác nhận remote SHA.
 
 ## 11. Vault/profile và project smoke setup
 
@@ -202,7 +205,7 @@ Vault setup semantics đã thống nhất: tyrant setup tại vault muốn chọ
 
 ### P0 — Khép acceptance handoff Codex → DSH
 
-1. Bắt đầu từ working tree hiện tại; xác nhận git status và giữ nguyên 4 thay đổi hiện có.
+1. Bắt đầu ở `D:\Working\Tyrant-Engine` trên branch `main`; kiểm tra `git status` và source SHA trước khi tiếp tục.
 2. Kiểm tra local task/events của đúng Codex UUID 9a08e580-ffe6-4031-bae1-67f77515ff79, không nhầm với stale handoff/task IDs như 7cfaa2cb-..., 781a452b-..., hoặc DSH task 370e55af-....
 3. Xác nhận Codex task/session thực sự kết thúc bình thường và SessionEnd hook gọi finish/handoff + memory sync; kiểm tra lifecycle, event actor, host/session, ai_memory_sync.status, handoff_status và error fields.
 4. Nếu Codex task còn active hoặc sync not_started, xác định vì sao close hook không chạy; không tự đánh dấu handoff thành công và không tạo handoff giả.
@@ -232,4 +235,4 @@ Vault setup semantics đã thống nhất: tyrant setup tại vault muốn chọ
 
 ## 14. Prompt bàn giao có thể dùng ở phiên AI mới
 
-> Đọc CURRENT.md ở root Tyrant Engine trước. Xác nhận repo đúng là D:\Working\Tyrant-Engine-vault-setup, branch/dirty diff, rồi đọc SPEC-03, SPEC-06, SPEC-07 và SPEC-08 cùng src/adapters/command-hook.ts, src/adapters/session-end.ts, src/adapters/auto-preflight.ts. Tiếp tục khép đúng acceptance Codex → DSH handoff; task Codex candidate là 9a08e580-ffe6-4031-bae1-67f77515ff79, DSH task không handoff là 370e55af-00e2-4c1b-a425-0510c5e57289. Đối chiếu lifecycle/event/sync thật, không suy diễn từ provider ready, không tạo handoff giả. Giữ nguyên các thay đổi chưa commit hiện có. Không push GitHub cho đến khi diff được review và checks chạy lại.
+> Đọc `CURRENT.md` ở `D:\Working\Tyrant-Engine` trước. Xác nhận đây là repo canonical trên `main`, kiểm tra `git status` và SHA remote. Đọc SPEC-03, SPEC-06, SPEC-07, SPEC-08 cùng `src/adapters/command-hook.ts`, `src/adapters/session-end.ts`, `src/adapters/auto-preflight.ts`. Tiếp tục khép acceptance Codex → DSH handoff; task Codex candidate là `9a08e580-ffe6-4031-bae1-67f77515ff79`, DSH task không handoff là `370e55af-00e2-4c1b-a425-0510c5e57289`. Đối chiếu lifecycle/event/sync thật, không suy diễn từ provider ready, không tạo handoff giả. Mọi source change chỉ làm tại repo canonical; cập nhật CURRENT, review, chạy checks rồi push lên `main` theo yêu cầu người dùng.
