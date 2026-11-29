@@ -1,6 +1,5 @@
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { AI_MEMORY_UPSTREAM_PIN } from "../routing/catalog";
+import contractData from "../../vendor/ai-memory/tools.json";
 
 export type AiMemoryToolDefinition = {
   name: string;
@@ -19,8 +18,7 @@ type AiMemoryToolContract = {
   tools: AiMemoryToolDefinition[];
 };
 
-const contractPath = join(import.meta.dir, "../../vendor/ai-memory/tools.json");
-const contract = JSON.parse(readFileSync(contractPath, "utf8")) as AiMemoryToolContract;
+const contract = contractData as AiMemoryToolContract;
 
 if (JSON.stringify(contract.upstream) !== JSON.stringify(AI_MEMORY_UPSTREAM_PIN)) {
   throw new Error("ai_memory_tool_contract_pin_mismatch");
