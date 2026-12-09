@@ -1,15 +1,21 @@
 import { afterAll, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { ensureGraphifyRuntime, graphifyRuntimeStatus, GRAPHIFY_PINNED_VERSION, type GraphifyRuntimeOptions } from "../src/setup/graphify-runtime";
+import { ensureGraphifyRuntime, graphifyRuntimeStatus, GRAPHIFY_PINNED_VERSION, UV_PINNED_VERSION, type GraphifyRuntimeOptions } from "../src/setup/graphify-runtime";
 
 const root = await mkdtemp(join(tmpdir(), "tyrant-graphify-runtime-"));
 afterAll(async () => { await rm(root, { recursive: true, force: true }); });
 
 function options(name: string): GraphifyRuntimeOptions {
-  return { stateDirectory: join(root, name), env: { PATH: "" }, graphifyExecutable: null, uvExecutable: null };
+  const bytes = new TextEncoder().encode("fixture graphify wheel");
+  return {
+    stateDirectory: join(root, name), env: { PATH: "" }, graphifyExecutable: null, uvExecutable: null,
+    graphifyWheel: { name: `graphifyy-${GRAPHIFY_PINNED_VERSION}-py3-none-any.whl`, url: `https://files.pythonhosted.org/${GRAPHIFY_PINNED_VERSION}/graphifyy-${GRAPHIFY_PINNED_VERSION}-py3-none-any.whl`, sha256: createHash("sha256").update(bytes).digest("hex") },
+    fetcher: async () => new Response(bytes),
+  };
 }
 
 test("uses an already installed exact Graphify version without reinstalling it", async () => {
@@ -46,7 +52,7 @@ test("installs the pinned package into Tyrant-managed tool and Python directorie
         expect(args).not.toContain("--bin-dir");
         expect(args).not.toContain("--tool-dir");
         await mkdir(binDirectory, { recursive: true });
-        await writeFile(join(binDirectory, "graphify.exe"), "fixture");
+        await writeFile(join(binDirectory, process.platform === "win32" ? "graphify.exe" : "graphify"), "fixture");
         return { exitCode: 0, stdout: "installed" };
       }
       if (args[0] === "--version") return { exitCode: 0, stdout: installed ? `graphify ${GRAPHIFY_PINNED_VERSION}` : "uv 0.13.0" };
@@ -54,7 +60,7 @@ test("installs the pinned package into Tyrant-managed tool and Python directorie
     },
   });
   expect(result).toMatchObject({ status: "ready", source: "managed", version: GRAPHIFY_PINNED_VERSION });
-  expect(result.executable).toBe(join(selected.stateDirectory!, "runtimes", "graphify", GRAPHIFY_PINNED_VERSION, "bin", "graphify.exe"));
+  expect(result.executable).toBe(join(selected.stateDirectory!, "runtimes", "graphify", GRAPHIFY_PINNED_VERSION, "bin", process.platform === "win32" ? "graphify.exe" : "graphify"));
   expect(installed).toBe(true);
   expect(installEnv?.UV_TOOL_DIR).toBe(join(selected.stateDirectory!, "runtimes", "graphify", GRAPHIFY_PINNED_VERSION, "tools"));
   expect(installEnv?.UV_PYTHON_INSTALL_DIR).toBe(join(selected.stateDirectory!, "runtimes", "python"));
@@ -63,7 +69,7 @@ test("installs the pinned package into Tyrant-managed tool and Python directorie
 
 test("bootstraps missing uv privately and still requests a Tyrant-managed Python", async () => {
   const selected = options("bootstrap");
-  const bootstrapped = join(selected.stateDirectory!, "runtimes", "uv", "0.13.7", "uv.exe");
+  const bootstrapped = join(selected.stateDirectory!, "runtimes", "uv", UV_PINNED_VERSION, "uv.exe");
   let bootstrapCalls = 0;
   let installArgs: string[] = [];
   let installed = false;
@@ -71,7 +77,7 @@ test("bootstraps missing uv privately and still requests a Tyrant-managed Python
     ...selected,
     bootstrapUv: async () => { bootstrapCalls += 1; return bootstrapped; },
     runCommand: async (executable, args) => {
-      if (executable === bootstrapped && args[0] === "--version") return { exitCode: 0, stdout: "uv 0.13.7" };
+      if (executable === bootstrapped && args[0] === "--version") return { exitCode: 0, stdout: `uv ${UV_PINNED_VERSION}` };
       if (executable === bootstrapped && args[0] === "tool") { installed = true; installArgs = args; return { exitCode: 0, stdout: "installed" }; }
       if (args[0] === "--version" && installed) return { exitCode: 0, stdout: `graphify ${GRAPHIFY_PINNED_VERSION}` };
       throw new Error("unexpected command");
@@ -79,7 +85,7 @@ test("bootstraps missing uv privately and still requests a Tyrant-managed Python
   });
   expect(result.status).toBe("ready");
   expect(bootstrapCalls).toBe(1);
-  expect(installArgs).toContain("graphifyy==0.9.109");
+  expect(installArgs.at(-1)).toEndWith(`graphifyy-${GRAPHIFY_PINNED_VERSION}-py3-none-any.whl`);
   expect(installArgs).toContain("only-managed");
   expect(installArgs).toContain("3.13");
   expect(installArgs).not.toContain("--bin-dir");

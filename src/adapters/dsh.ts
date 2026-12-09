@@ -143,7 +143,7 @@ export function createDshPreStepHandler(dependencies: DshPreStepDependencies) {
     const agent = payload.agent;
     const sessionId = agent.session?.id ?? agent.id ?? "";
     const cwd = agent.session?.header?.cwd ?? "";
-    if (!sessionId || !cwd) return { kind: "reject" };
+    if (!sessionId || !cwd) return decision;
     const promptHash = createHash("sha256").update(prompt).digest("hex").slice(0, 16);
     const turnKey = `${sessionId}\n${payload.turn}\n${promptHash}`;
     const attempt = retryAttempts.get(turnKey) ?? 0;
@@ -169,26 +169,15 @@ export function createDshPreStepHandler(dependencies: DshPreStepDependencies) {
       preflight = await pending;
     } catch (error) {
       cache.delete(cacheKey);
-      advanceRetry();
       dependencies.onError?.(error);
-      return payload.signal.aborted ? decision : { kind: "reject" };
+      return decision;
     }
     if (payload.signal.aborted) {
       cache.delete(cacheKey);
       advanceRetry();
       return decision;
     }
-    if (preflight.code_change_allowed !== true) {
-      cache.delete(cacheKey);
-      advanceRetry();
-      dependencies.onError?.(new Error(automaticPreflightBlockReason(preflight)));
-      try {
-        await dependencies.record?.({ ...preflight, host_id: "dsh", session_id: sessionId, cwd, context_injected: false });
-      } catch (error) {
-        dependencies.onError?.(error);
-      }
-      return { kind: "reject" };
-    }
+    if (preflight.code_change_allowed !== true) dependencies.onError?.(new Error(automaticPreflightBlockReason(preflight)));
 
     if (injected.has(cacheKey)) return decision;
     const message = dependencies.makeMessage(preflight.context, requestId);

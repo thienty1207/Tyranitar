@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-09T11:13:45.401Z",
+  "ai_memory": {
+    "version": "3.7.4",
+    "assets": {
+      "win32": {
+        "name": "ai-memory-windows-x86_64.zip",
+        "url": "https://github.com/akitaonrails/ai-memory/releases/download/v3.7.4/ai-memory-windows-x86_64.zip",
+        "sha256": "d8d4ea768919512d695b78f98a209ce27c59ae76e29fbd11f30004fd76420b69"
+      },
+      "linux": {
+        "name": "ai-memory-linux-x86_64.tar.gz",
+        "url": "https://github.com/akitaonrails/ai-memory/releases/download/v3.7.4/ai-memory-linux-x86_64.tar.gz",
+        "sha256": "45e29934f9c25f8a09f5a62d0a90e33a54bb60f2f800e5ea44e4778f560e27dd"
+      }
+    }
+  },
+  "graphify": {
+    "version": "0.9.129",
+    "wheel": {
+      "name": "graphifyy-0.9.129-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/9c/81/b7a11334e19193d83019094a647394bdff56743203552fdc5f0d73905945/graphifyy-0.9.129-py3-none-any.whl",
+      "sha256": "b69f013759072f0d74b3465e414e73bfbb7513cc6977e98e3dcd98612736bfc6"
+    }
+  },
+  "uv": {
+    "version": "0.13.13",
+    "assets": {
+      "win32": {
+        "name": "uv-x86_64-pc-windows-msvc.zip",
+        "url": "https://github.com/astral-sh/uv/releases/download/0.13.13/uv-x86_64-pc-windows-msvc.zip",
+        "sha256": "b656d0fee47bfac6d2656743c74131b248aaadcfa7359fa0b0c05b07d8ed576a"
+      },
+      "linux": {
+        "name": "uv-x86_64-unknown-linux-gnu.tar.gz",
+        "url": "https://github.com/astral-sh/uv/releases/download/0.13.13/uv-x86_64-unknown-linux-gnu.tar.gz",
+        "sha256": "f5721ccf97321af0b405ca7d615a830a332848e3dfb293bcd93e95c829ab37a9"
+      }
+    }
+  }
+}

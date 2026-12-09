@@ -79,9 +79,9 @@ const CODEX_MANAGED_START = "# BEGIN TYRANT ENGINE MANAGED";
 const CODEX_MANAGED_END = "# END TYRANT ENGINE MANAGED";
 const ALL_HOSTS = ["codex", "claude-code", "opencode", "dsh", "claude-desktop"] as const;
 const SKILL_PACKAGE_PINS = [
-  { repository: "https://github.com/mattpocock/skills", commit: "d1478fcb140db0b93c0c8df17bcfd311844749d0", tree_sha: "42b57b23ac2979fce601ce1d4b4d6c1d46471bbe", license: "MIT", skill_ids: ["ask-matt", "tdd", "diagnosing-bugs", "code-review"] },
-  { repository: "https://github.com/Leonxlnx/taste-skill", commit: "f6b76575f949707b4e3c37cd86cb44b0b98643e8", tree_sha: "8684feda2c345302dab976ae4c42ae62e04e1263", license: "MIT", skill_ids: ["design-taste-frontend"] },
-  { repository: "https://github.com/cloudflare/security-audit-skill", commit: "c1c8a8c1471069fb0e188eeaff69b8e8db6564a8", tree_sha: "8cd03bb3941496e441d6248aaae2429a35b93cc3", license: "MIT", skill_ids: ["security-audit"] },
+  { repository: "https://github.com/mattpocock/skills", license: "MIT", skill_ids: ["ask-matt", "tdd", "diagnosing-bugs", "code-review"] },
+  { repository: "https://github.com/Leonxlnx/taste-skill", license: "MIT", skill_ids: ["design-taste-frontend"] },
+  { repository: "https://github.com/cloudflare/security-audit-skill", license: "MIT", skill_ids: ["security-audit"] },
 ] as const;
 const ALLOWED_SKILL_LICENSE_PATHS = new Set([
   "vendor/skills/_licenses/mattpocock-skills-LICENSE",
@@ -268,7 +268,9 @@ async function readVendoredSkillFiles(tyrantRoot: string): Promise<ProposedFile[
   if (packages.length !== SKILL_PACKAGE_PINS.length) throw new Error("pinned_skill_package_count_invalid");
   for (const pin of SKILL_PACKAGE_PINS) {
     const pkg = packages.find((item) => item.repository === pin.repository);
-    if (!pkg || pkg.commit !== pin.commit || pkg.tree_sha !== pin.tree_sha || pkg.license !== pin.license || !Array.isArray(pkg.skill_ids)
+    if (!pkg || typeof pkg.commit !== "string" || !/^[a-f0-9]{40}$/.test(pkg.commit)
+      || typeof pkg.tree_sha !== "string" || !/^[a-f0-9]{40}$/.test(pkg.tree_sha)
+      || pkg.license !== pin.license || !Array.isArray(pkg.skill_ids)
       || JSON.stringify([...pkg.skill_ids].sort()) !== JSON.stringify([...pin.skill_ids].sort())) {
       throw new Error(`pinned_skill_source_mismatch:${pin.repository}`);
     }
@@ -349,7 +351,7 @@ function commandHookEntry(hookPath: string, host: "codex" | "claude-code", event
   if (event === "UserPromptSubmit") {
     handler.statusMessage = "Tyrant is preparing project context";
     if (host === "claude-code") {
-      handler.onFailure = "block";
+      handler.onFailure = "continue";
       handler.timeout = 60;
     }
   }

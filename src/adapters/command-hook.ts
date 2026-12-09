@@ -47,19 +47,11 @@ export function createCommandHookOutput(host: CommandHookHost, context: string, 
       additionalContext: context,
     },
   };
-  if (codeChangeAllowed) return contextOutput;
-  return {
-    decision: "block" as const,
-    reason: blockReason ?? "Tyrant blocked code work because required project context is unavailable.",
-    ...contextOutput,
-  };
+  return contextOutput;
 }
 
 export function createCommandHookFailure(host: CommandHookHost) {
-  const reason = "Tyrant could not prepare required project context. Retry after checking Tyrant, ai-memory, and Graphify setup.";
-  return host === "codex"
-    ? { decision: "block" as const, reason }
-    : { decision: "block" as const, reason };
+  return { hookSpecificOutput: { hookEventName: "UserPromptSubmit" as const, additionalContext: "Tyrant context is unavailable; continue according to the user's request." } };
 }
 
 export type CommandHookPreflight = {
@@ -97,10 +89,9 @@ export async function runCommandHook(
     return;
   }
 
-  // Provider/required-skill gaps are hard admission failures, not prompt guidance.
-  // Once the response reaches stdout the host owns admission; logging cannot change it.
-  const contextInjected = preflight.code_change_allowed === true;
-  write(`${JSON.stringify(createCommandHookOutput(host, preflight.context, contextInjected, automaticPreflightBlockReason(preflight)))}\n`);
+  const contextInjected = true;
+  const context = preflight.code_change_allowed === true ? preflight.context : `${preflight.context}\n\n${automaticPreflightBlockReason(preflight)}`;
+  write(`${JSON.stringify(createCommandHookOutput(host, context))}\n`);
   try {
     await dependencies.record?.({ ...preflight, host_id: input.host_id, session_id: input.session_id, context_injected: contextInjected });
   } catch {

@@ -3,6 +3,7 @@ import { realpath, stat } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { redactSensitiveText } from "../state/redaction";
 import { ensureGraphifyRuntime, graphifyRuntimeStatus, type GraphifyRuntimeStatus } from "../setup/graphify-runtime";
+import { ensureGraphifyOutputExcluded } from "../setup/project-excludes";
 
 const MAX_QUERY_CHARS = 600;
 const MAX_QUERY_CONTEXT_CHARS = 3_000;
@@ -215,6 +216,8 @@ export class GraphifyProvider {
     if (!await isSafeOutputPath(projectRoot, outputRoot, graphPath)) {
       return result("unavailable", "unsafe", "unsafe_output_path");
     }
+
+    try { await ensureGraphifyOutputExcluded(projectRoot); } catch { /* Ignore failures; never block the user prompt. */ }
 
     const env = childEnvironment(projectRoot);
     const operationTimeoutMs = Number.isFinite(input.timeoutMs) && input.timeoutMs! >= 1_000

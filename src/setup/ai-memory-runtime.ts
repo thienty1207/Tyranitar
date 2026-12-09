@@ -1,17 +1,20 @@
 import { createHash, randomUUID } from "node:crypto";
 import { execFile as execFileCallback, spawn as spawnProcess } from "node:child_process";
 import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, readdir, readlink, rename, rm, writeFile } from "node:fs/promises";
 import { createConnection, createServer } from "node:net";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { getTyrantUserDirectory, type VaultProfile } from "./profiles";
 import { TYRANT_VERSION } from "../version";
+import upstreamRuntimeManifest from "../../vendor/upstream-runtimes.json";
 
-export const AI_MEMORY_PINNED_VERSION = "3.4.7";
-const AI_MEMORY_ARCHIVE_URL = `https://github.com/akitaonrails/ai-memory/releases/download/v${AI_MEMORY_PINNED_VERSION}/ai-memory-windows-x86_64.zip`;
-const AI_MEMORY_ARCHIVE_SHA256 = "69f41ea75c8422d8ff21543fcc2423f99ff1c3ac83b388a5097c49bc8e31e715";
+export const AI_MEMORY_PINNED_VERSION = upstreamRuntimeManifest.ai_memory.version;
+const AI_MEMORY_ASSETS = {
+  win32: { ...upstreamRuntimeManifest.ai_memory.assets.win32, executable: "ai-memory.exe" },
+  linux: { ...upstreamRuntimeManifest.ai_memory.assets.linux, executable: "ai-memory" },
+} as const;
 const AI_MEMORY_MAX_ARCHIVE_BYTES = 200 * 1024 * 1024;
 const MAX_TOKEN_FILE_BYTES = 16_384;
 const DEFAULT_STARTUP_RETRIES = 20;
@@ -146,8 +149,8 @@ function managedAiMemoryDirectory(stateDirectory: string): string {
   return join(stateDirectory, "runtimes", "ai-memory", AI_MEMORY_PINNED_VERSION);
 }
 
-function managedAiMemoryExecutable(stateDirectory: string): string {
-  return join(managedAiMemoryDirectory(stateDirectory), "ai-memory.exe");
+function managedAiMemoryExecutable(stateDirectory: string, platform: NodeJS.Platform): string {
+  return join(managedAiMemoryDirectory(stateDirectory), platform === "win32" ? AI_MEMORY_ASSETS.win32.executable : AI_MEMORY_ASSETS.linux.executable);
 }
 
 function resolveExecutable(dependencies: AiMemoryRuntimeDependencies): { explicit?: string; system?: string } {
@@ -155,7 +158,7 @@ function resolveExecutable(dependencies: AiMemoryRuntimeDependencies): { explici
   if (explicit) return { explicit };
   const system = dependencies.resolveSystemExecutable
     ? dependencies.resolveSystemExecutable()
-    : Bun.which("ai-memory") ?? Bun.which("ai-memory.exe")
+      : Bun.which("ai-memory") ?? Bun.which("ai-memory.exe")
       ?? (process.platform === "win32" && process.env.LOCALAPPDATA
         ? [resolve(process.env.LOCALAPPDATA, "Programs", "ai-memory", "ai-memory.exe")].find(existsSync)
         : undefined);
@@ -186,8 +189,9 @@ export function buildAiMemoryExtractionCommand(): string {
   return "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop; [System.IO.Compression.ZipFile]::ExtractToDirectory($env:TYRANT_AI_MEMORY_ARCHIVE, $env:TYRANT_AI_MEMORY_EXTRACT_TO); $files = @(Get-ChildItem -LiteralPath $env:TYRANT_AI_MEMORY_EXTRACT_TO -Recurse -File -Filter 'ai-memory.exe'); if ($files.Count -ne 1) { exit 21 }; Copy-Item -LiteralPath $files[0].FullName -Destination $env:TYRANT_AI_MEMORY_OUTPUT -Force";
 }
 
-async function verifyManagedAiMemoryRuntime(directory: string): Promise<string | undefined> {
-  const executable = join(directory, "ai-memory.exe");
+async function verifyManagedAiMemoryRuntime(directory: string, platform: "win32" | "linux"): Promise<string | undefined> {
+  const asset = AI_MEMORY_ASSETS[platform];
+  const executable = join(directory, asset.executable);
   const metadataPath = join(directory, "runtime.json");
   try {
     const [executableInfo, metadataInfo, executableBytes, metadataBytes] = await Promise.all([
@@ -198,7 +202,8 @@ async function verifyManagedAiMemoryRuntime(directory: string): Promise<string |
     }
     const metadata = JSON.parse(metadataBytes) as Record<string, unknown>;
     if (metadata.version !== AI_MEMORY_PINNED_VERSION
-      || metadata.archive_sha256 !== AI_MEMORY_ARCHIVE_SHA256
+      || metadata.archive_sha256 !== asset.sha256
+      || metadata.platform !== platform
       || metadata.executable_sha256 !== createHash("sha256").update(executableBytes).digest("hex")) {
       throw new Error("ai_memory_managed_state_conflict");
     }
@@ -216,19 +221,21 @@ export async function installPinnedAiMemoryRuntime(
 ): Promise<string> {
   const platform = options.platform ?? process.platform;
   const arch = options.arch ?? process.arch;
-  if (platform !== "win32" || arch !== "x64") throw new Error("ai_memory_provision_platform_unsupported");
+  if ((platform !== "win32" && platform !== "linux") || arch !== "x64") throw new Error("ai_memory_provision_platform_unsupported");
+  const asset = AI_MEMORY_ASSETS[platform];
   const normalizedState = resolve(stateDirectory);
   const runtimeRoot = join(normalizedState, "runtimes", "ai-memory");
   const destination = managedAiMemoryDirectory(normalizedState);
-  const managedExecutable = await verifyManagedAiMemoryRuntime(destination);
-  if (managedExecutable) return managedExecutable;
+  const expectedExecutable = join(destination, asset.executable);
+  const managedExecutable = await verifyManagedAiMemoryRuntime(destination, platform as "win32" | "linux");
+  if (managedExecutable && managedExecutable === expectedExecutable) return managedExecutable;
   if (existsSync(destination)) throw new Error("ai_memory_managed_state_conflict");
   await mkdir(runtimeRoot, { recursive: true });
   const staging = await mkdtemp(join(runtimeRoot, `.install-${randomUUID()}-`));
   try {
     let response: Response;
     try {
-      response = await (options.fetcher ?? fetch)(AI_MEMORY_ARCHIVE_URL, { signal: AbortSignal.timeout(60_000), redirect: "follow" });
+      response = await (options.fetcher ?? fetch)(asset.url, { signal: AbortSignal.timeout(60_000), redirect: "follow" });
     } catch {
       throw new Error("ai_memory_download_failed");
     }
@@ -238,25 +245,48 @@ export async function installPinnedAiMemoryRuntime(
     const archive = new Uint8Array(await response.arrayBuffer());
     if (archive.length > AI_MEMORY_MAX_ARCHIVE_BYTES) throw new Error("ai_memory_archive_too_large");
     const archiveSha256 = createHash("sha256").update(archive).digest("hex");
-    if (archiveSha256 !== AI_MEMORY_ARCHIVE_SHA256) throw new Error("ai_memory_checksum_mismatch");
+    if (archiveSha256 !== asset.sha256) throw new Error("ai_memory_checksum_mismatch");
 
-    const archivePath = join(staging, "ai-memory.zip");
+    const archivePath = join(staging, asset.name);
     const extractionPath = join(staging, "unpacked");
     const readyPath = join(staging, "ready");
-    const stagedExecutable = join(readyPath, "ai-memory.exe");
+    const stagedExecutable = join(readyPath, asset.executable);
     await writeFile(archivePath, archive, { flag: "wx" });
     await mkdir(extractionPath);
     await mkdir(readyPath);
-    const extractEnv = {
-      ...sanitizedRuntimeEnvironment(process.env),
-      TYRANT_AI_MEMORY_ARCHIVE: archivePath,
-      TYRANT_AI_MEMORY_EXTRACT_TO: extractionPath,
-      TYRANT_AI_MEMORY_OUTPUT: stagedExecutable,
-    };
-    const extracted = await (options.runCommand ?? defaultRunCommand)("powershell.exe", [
-      "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", buildAiMemoryExtractionCommand(),
-    ], extractEnv, 60_000);
-    if (extracted.exitCode !== 0 || !existsSync(stagedExecutable)) throw new Error("ai_memory_extract_failed");
+    if (platform === "win32") {
+      const extractEnv = {
+        ...sanitizedRuntimeEnvironment(process.env),
+        TYRANT_AI_MEMORY_ARCHIVE: archivePath,
+        TYRANT_AI_MEMORY_EXTRACT_TO: extractionPath,
+        TYRANT_AI_MEMORY_OUTPUT: stagedExecutable,
+      };
+      const extracted = await (options.runCommand ?? defaultRunCommand)("powershell.exe", [
+        "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", buildAiMemoryExtractionCommand(),
+      ], extractEnv, 60_000);
+      if (extracted.exitCode !== 0 || !existsSync(stagedExecutable)) throw new Error("ai_memory_extract_failed");
+    } else {
+      const tar = options.runCommand ?? defaultRunCommand;
+      const listing = await tar("tar", ["-tzf", archivePath], sanitizedRuntimeEnvironment(process.env), 60_000);
+      if (listing.exitCode !== 0 || !listing.stdout.trim()) throw new Error("ai_memory_archive_invalid");
+      const entries = listing.stdout.split(/\r?\n/).filter(Boolean);
+      if (entries.some((entry) => entry.startsWith("/") || entry.split("/").some((part) => part === ".." || part === "."))) throw new Error("ai_memory_archive_path_invalid");
+      const unpacked = await tar("tar", ["-xzf", archivePath, "-C", extractionPath], sanitizedRuntimeEnvironment(process.env), 60_000);
+      if (unpacked.exitCode !== 0) throw new Error("ai_memory_extract_failed");
+      const candidates: string[] = [];
+      async function findExecutable(directory: string): Promise<void> {
+        for (const item of await readdir(directory, { withFileTypes: true })) {
+          const path = join(directory, item.name);
+          if (item.isSymbolicLink()) continue;
+          if (item.isDirectory()) await findExecutable(path);
+          else if (item.isFile() && item.name === asset.executable) candidates.push(path);
+        }
+      }
+      await findExecutable(extractionPath);
+      if (candidates.length !== 1) throw new Error("ai_memory_binary_invalid");
+      await copyFile(candidates[0]!, stagedExecutable);
+      await chmod(stagedExecutable, 0o700);
+    }
     const stagedInfo = await lstat(stagedExecutable);
     if (!stagedInfo.isFile() || stagedInfo.isSymbolicLink() || stagedInfo.size < 1024 || stagedInfo.size > 128 * 1024 * 1024) {
       throw new Error("ai_memory_binary_invalid");
@@ -264,19 +294,20 @@ export async function installPinnedAiMemoryRuntime(
     const executableBytes = await readFile(stagedExecutable);
     const metadata = {
       version: AI_MEMORY_PINNED_VERSION,
-      archive_sha256: AI_MEMORY_ARCHIVE_SHA256,
+      archive_sha256: asset.sha256,
+      platform,
       executable_sha256: createHash("sha256").update(executableBytes).digest("hex"),
     };
     await writeFile(join(readyPath, "runtime.json"), `${JSON.stringify(metadata, null, 2)}\n`, { flag: "wx", mode: 0o600 });
     try {
       await rename(readyPath, destination);
     } catch (error) {
-      const concurrent = await verifyManagedAiMemoryRuntime(destination);
+      const concurrent = await verifyManagedAiMemoryRuntime(destination, platform as "win32" | "linux");
       if (concurrent) return concurrent;
       if ((error as NodeJS.ErrnoException).code === "EEXIST" || existsSync(destination)) throw new Error("ai_memory_managed_state_conflict");
       throw new Error("ai_memory_install_failed");
     }
-    return join(destination, "ai-memory.exe");
+    return expectedExecutable;
   } finally {
     await rm(staging, { recursive: true, force: true }).catch(() => undefined);
   }
@@ -365,6 +396,40 @@ async function defaultInspectEndpointOwner(
     throw new Error("ai_memory_endpoint_owner_unverified");
   }
 
+  if (process.platform === "linux") {
+    const inodes = new Set<string>();
+    for (const table of ["/proc/net/tcp", "/proc/net/tcp6"]) {
+      const contents = await readFile(table, "utf8").catch(() => "");
+      for (const line of contents.split(/\r?\n/).slice(1)) {
+        const columns = line.trim().split(/\s+/);
+        const localAddress = columns[1];
+        if (!localAddress || Number.parseInt(localAddress.slice(localAddress.lastIndexOf(":") + 1), 16) !== config.port || columns[3] !== "0A") continue;
+        const inode = columns[9];
+        if (inode) inodes.add(inode);
+      }
+    }
+    if (!inodes.size) return "foreign";
+    const candidates = expectedProcessId === undefined
+      ? (await readdir("/proc")).filter((name) => /^\d+$/.test(name))
+      : [String(expectedProcessId)];
+    for (const pid of candidates) {
+      let descriptors: string[];
+      try { descriptors = await readdir(`/proc/${pid}/fd`); } catch { continue; }
+      let ownsSocket = false;
+      for (const fd of descriptors) {
+        try {
+          const target = await readlink(`/proc/${pid}/fd/${fd}`);
+          if (target.startsWith("socket:[") && inodes.has(target.slice(8, -1))) { ownsSocket = true; break; }
+        } catch { /* Process ended or access is restricted. */ }
+      }
+      if (!ownsSocket) continue;
+      let command = "";
+      try { command = (await readFile(`/proc/${pid}/cmdline`)).toString("utf8").replaceAll("\0", " "); } catch { return "foreign"; }
+      return command.includes("ai-memory") && command.includes("--data-dir") && command.includes(config.dataDirectory)
+        && command.includes("--config") && command.includes(config.configPath) && command.includes(String(config.port)) ? "owned" : "foreign";
+    }
+    return "foreign";
+  }
   const listener = await runCommand("lsof", ["-t", "-nP", `-iTCP:${config.port}`, "-sTCP:LISTEN"]);
   if (listener.exitCode !== 0) throw new Error("ai_memory_endpoint_owner_unverified");
   const pids = [...new Set(listener.stdout.split(/\s+/).map((part) => Number(part)).filter((pid) => Number.isInteger(pid) && pid > 0))];
@@ -373,9 +438,7 @@ async function defaultInspectEndpointOwner(
   if (processInfo.exitCode !== 0) return "foreign";
   const command = processInfo.stdout;
   return command.includes("ai-memory") && command.includes("--data-dir") && command.includes(config.dataDirectory)
-    && command.includes("--config") && command.includes(config.configPath) && command.includes(String(config.port))
-    ? "owned"
-    : "foreign";
+    && command.includes("--config") && command.includes(config.configPath) && command.includes(String(config.port)) ? "owned" : "foreign";
 }
 
 export async function inspectAiMemoryEndpointOwner(

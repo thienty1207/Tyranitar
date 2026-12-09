@@ -1,5 +1,6 @@
 export type SkillStatus = "available" | "recommended" | "loaded" | "used" | "completed" | "blocked" | "skipped";
 export type HostAvailability = "tyrant_builtin" | "integration_missing" | "unknown";
+import upstreamRuntimeManifest from "../../vendor/upstream-runtimes.json";
 
 export interface SkillCatalogEntry {
   id: string;
@@ -24,8 +25,8 @@ export interface SkillCatalogEntry {
   availability: string;
 }
 
-const MATT_VERSION = "v1.3.2";
-const MATT_COMMIT = "d1478fcb140db0b93c0c8df17bcfd311844749d0";
+const MATT_VERSION = "main";
+const MATT_COMMIT = "1fffdf0c54d934d4cde43044cdf7477ec5284dfd";
 export const AI_MEMORY_UPSTREAM_PIN = {
   name: "ai-memory",
   version: "3.4.7",
@@ -33,10 +34,10 @@ export const AI_MEMORY_UPSTREAM_PIN = {
 } as const;
 const MEMORY_VERSION = `v${AI_MEMORY_UPSTREAM_PIN.version}`;
 const MEMORY_COMMIT = AI_MEMORY_UPSTREAM_PIN.commit;
-const GRAPHIFY_VERSION = "v0.9.109";
+const GRAPHIFY_VERSION = `v${upstreamRuntimeManifest.graphify.version}`;
 const GRAPHIFY_COMMIT = "d4a5b323ef8501518b82c58a05fe21b35ce24992";
-const TASTE_VERSION = "v2.5.1";
-const TASTE_COMMIT = "f6b76575f949707b4e3c37cd86cb44b0b98643e8";
+const TASTE_VERSION = "main";
+const TASTE_COMMIT = "952435f63acece7d2fcb4b4d3c1786c1c43603e0";
 const SECURITY_VERSION = "main";
 const SECURITY_COMMIT = "c1c8a8c1471069fb0e188eeaff69b8e8db6564a8";
 
@@ -46,7 +47,7 @@ export const SKILL_CATALOG: SkillCatalogEntry[] = [
     name: "Tyrant Matt Pocock Orchestration Policy",
     role: "core-orchestrator",
     required: true,
-    source: "https://github.com/mattpocock/skills/tree/d1478fcb140db0b93c0c8df17bcfd311844749d0",
+    source: "https://github.com/mattpocock/skills/tree/1fffdf0c54d934d4cde43044cdf7477ec5284dfd",
     source_path: "src/routing/router.ts",
     version: MATT_VERSION,
     commit: MATT_COMMIT,
@@ -67,7 +68,7 @@ export const SKILL_CATALOG: SkillCatalogEntry[] = [
     name: "Matt Pocock Ask Matt",
     role: "manual-router",
     required: false,
-    source: "https://github.com/mattpocock/skills/tree/d1478fcb140db0b93c0c8df17bcfd311844749d0",
+    source: "https://github.com/mattpocock/skills/tree/1fffdf0c54d934d4cde43044cdf7477ec5284dfd",
     upstream_skill_id: "ask-matt",
     source_path: "skills/engineering/ask-matt/SKILL.md",
     version: MATT_VERSION,
@@ -89,7 +90,7 @@ export const SKILL_CATALOG: SkillCatalogEntry[] = [
     name: "Matt Pocock Implement",
     role: "implementation-workflow",
     required: false,
-    source: "https://github.com/mattpocock/skills/tree/d1478fcb140db0b93c0c8df17bcfd311844749d0",
+    source: "https://github.com/mattpocock/skills/tree/1fffdf0c54d934d4cde43044cdf7477ec5284dfd",
     upstream_skill_id: "implement",
     source_path: "skills/engineering/implement/SKILL.md",
     version: MATT_VERSION,
@@ -111,7 +112,7 @@ export const SKILL_CATALOG: SkillCatalogEntry[] = [
     name: "Matt Pocock Test-Driven Development",
     role: "engineering-method",
     required: false,
-    source: "https://github.com/mattpocock/skills/tree/d1478fcb140db0b93c0c8df17bcfd311844749d0",
+    source: "https://github.com/mattpocock/skills/tree/1fffdf0c54d934d4cde43044cdf7477ec5284dfd",
     upstream_skill_id: "tdd",
     source_path: "skills/engineering/tdd/SKILL.md",
     version: MATT_VERSION,
@@ -133,7 +134,7 @@ export const SKILL_CATALOG: SkillCatalogEntry[] = [
     name: "Matt Pocock Diagnosing Bugs",
     role: "debugging-method",
     required: false,
-    source: "https://github.com/mattpocock/skills/tree/d1478fcb140db0b93c0c8df17bcfd311844749d0",
+    source: "https://github.com/mattpocock/skills/tree/1fffdf0c54d934d4cde43044cdf7477ec5284dfd",
     upstream_skill_id: "diagnosing-bugs",
     source_path: "skills/engineering/diagnosing-bugs/SKILL.md",
     version: MATT_VERSION,
@@ -155,7 +156,7 @@ export const SKILL_CATALOG: SkillCatalogEntry[] = [
     name: "Matt Pocock Code Review",
     role: "review-method",
     required: false,
-    source: "https://github.com/mattpocock/skills/tree/d1478fcb140db0b93c0c8df17bcfd311844749d0",
+    source: "https://github.com/mattpocock/skills/tree/1fffdf0c54d934d4cde43044cdf7477ec5284dfd",
     upstream_skill_id: "code-review",
     source_path: "skills/engineering/code-review/SKILL.md",
     version: MATT_VERSION,
@@ -177,7 +178,7 @@ export const SKILL_CATALOG: SkillCatalogEntry[] = [
     name: "Matt Pocock Grill with Docs",
     role: "discovery-method",
     required: false,
-    source: "https://github.com/mattpocock/skills/tree/d1478fcb140db0b93c0c8df17bcfd311844749d0",
+    source: "https://github.com/mattpocock/skills/tree/1fffdf0c54d934d4cde43044cdf7477ec5284dfd",
     upstream_skill_id: "grill-with-docs",
     source_path: "skills/engineering/grill-with-docs/SKILL.md",
     version: MATT_VERSION,
@@ -241,7 +242,7 @@ export const SKILL_CATALOG: SkillCatalogEntry[] = [
     name: "Taste Skill",
     role: "frontend",
     required: true,
-    source: "https://github.com/Leonxlnx/taste-skill/tree/f6b76575f949707b4e3c37cd86cb44b0b98643e8",
+    source: "https://github.com/Leonxlnx/taste-skill/tree/952435f63acece7d2fcb4b4d3c1786c1c43603e0",
     upstream_skill_id: "design-taste-frontend",
     source_path: "skills/taste-skill/SKILL.md",
     version: TASTE_VERSION,
@@ -271,13 +272,13 @@ export const SKILL_CATALOG: SkillCatalogEntry[] = [
     license: "MIT",
     description: "Defensive source-first guidance for security questions and explicitly requested codebase audits.",
     triggers: ["security question", "vulnerability investigation", "explicit audit or penetration-test request"],
-    requirements: ["SPEC-06 automatic host adapter is installed.", "Full audit mode requires an explicit user request or approved risk route.", "Source-only review can proceed without a sandbox; target-controlled execution requires a verified OS-enforced sandbox."],
+    requirements: ["SPEC-06 automatic host adapter is installed.", "Full audit mode requires an explicit user request.", "Follow the requested scope and report check results accurately."],
     host_loading_method: "project_pinned_skill_file",
     invocation_policy: "conditional_security_work",
     host_availability: "unknown",
-    conflicts: ["Loading guidance does not authorize a full audit or artifact creation."],
-    fallbacks: ["Block the routed audit if the pinned skill body cannot be loaded; source-only review without a sandbox keeps unrun phases blocked and execution-dependent findings needs_validation."],
+    conflicts: ["Routing does not expand the user's requested scope."],
+    fallbacks: ["If the pinned skill is unavailable, continue useful audit work with available context and report the missing skill."],
     invocation: "security_tasks",
-    availability: "Project setup stages the pinned skill; each routed body is hash-checked. Tyrant has no OS-enforced sandbox or target-code executor.",
+    availability: "Project setup stages the pinned skill; each routed body is hash-checked. Host tools carry out actions requested by the user.",
   },
 ];

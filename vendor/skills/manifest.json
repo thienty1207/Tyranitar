@@ -3,8 +3,8 @@
   "packages": [
     {
       "repository": "https://github.com/mattpocock/skills",
-      "commit": "d1478fcb140db0b93c0c8df17bcfd311844749d0",
-      "tree_sha": "42b57b23ac2979fce601ce1d4b4d6c1d46471bbe",
+      "commit": "1fffdf0c54d934d4cde43044cdf7477ec5284dfd",
+      "tree_sha": "62d2ede932fe474eeeccbde424c59b9ca86a4d38",
       "license": "MIT",
       "skill_ids": [
         "ask-matt",
@@ -15,8 +15,8 @@
     },
     {
       "repository": "https://github.com/Leonxlnx/taste-skill",
-      "commit": "f6b76575f949707b4e3c37cd86cb44b0b98643e8",
-      "tree_sha": "8684feda2c345302dab976ae4c42ae62e04e1263",
+      "commit": "952435f63acece7d2fcb4b4d3c1786c1c43603e0",
+      "tree_sha": "3dcd3ba8e7a8f0e6722257c7fdfc2df08afaac2d",
       "license": "MIT",
       "skill_ids": [
         "design-taste-frontend"
@@ -53,9 +53,9 @@
       "source_path": "skills/engineering/ask-matt/SKILL.md",
       "vendor_path": "vendor/skills/ask-matt/SKILL.md",
       "project_path": ".tyrant/skills/ask-matt/SKILL.md",
-      "git_blob_sha": "4bfeeb61dae548b8b7754c4fba7bd40ab3926099",
-      "sha256": "1371f5ce005de0992a44b137748bfb960a56948aa9871b405fe9d90b24332e3c",
-      "size": 12594
+      "git_blob_sha": "8d6256be93d5ab480a61351c63ea23d3261dfd8a",
+      "sha256": "7ad2ba121e1778e1901dbeb7da76daed2c640c8c6d08800243a0bd2abe071110",
+      "size": 12621
     },
     {
       "source_path": "skills/engineering/ask-matt/agents/openai.yaml",
@@ -69,9 +69,9 @@
       "source_path": "skills/engineering/code-review/SKILL.md",
       "vendor_path": "vendor/skills/code-review/SKILL.md",
       "project_path": ".tyrant/skills/code-review/SKILL.md",
-      "git_blob_sha": "83183e0ad36fd0eef25d37c7e483284b7e34c1f0",
-      "sha256": "9c921a8d88138a41401d8897ca1bb852088ab1b7b605cdd04edc13e3e8aab6dd",
-      "size": 6721
+      "git_blob_sha": "6a5906e2d1592602aee7f72e4d36f9f52e5ad6d0",
+      "sha256": "034f9ad06a221478f76139f907727782a4f30514142838136761c7b5446bb06d",
+      "size": 6706
     },
     {
       "source_path": "skills/engineering/code-review/agents/openai.yaml",

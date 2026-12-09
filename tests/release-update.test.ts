@@ -14,14 +14,15 @@ const releaseUpdateApi = await import("../src/setup/release-update").catch(() =>
 const fixtures = await mkdtemp(join(tmpdir(), "tyrant-release-update-"));
 afterAll(async () => { await rm(fixtures, { recursive: true, force: true }); });
 
-function releaseFixture(sha256: string) {
+function releaseFixture(sha256: string, platform: "windows" | "linux" = "windows") {
+  const assetName = platform === "windows" ? "tyrant-engine-0.1.1-windows-x64.zip" : "tyrant-engine-0.1.1-linux-x64.tar.gz";
   return {
     tag_name: "v0.1.1",
     draft: false,
     prerelease: false,
     assets: [{
-      name: "tyrant-engine-0.1.1-windows-x64.zip",
-      browser_download_url: "https://github.com/thienty1207/Tyranitar/releases/download/v0.1.1/tyrant-engine-0.1.1-windows-x64.zip",
+      name: assetName,
+      browser_download_url: `https://github.com/thienty1207/Tyranitar/releases/download/v0.1.1/${assetName}`,
       digest: `sha256:${sha256}`,
       state: "uploaded",
     }],
@@ -77,11 +78,25 @@ test("selects only a published stable Windows asset whose tag, name, and GitHub 
     version: "0.1.1",
     url: "https://github.com/thienty1207/Tyranitar/releases/download/v0.1.1/tyrant-engine-0.1.1-windows-x64.zip",
     sha256: digest,
+    name: "tyrant-engine-0.1.1-windows-x64.zip",
+    platform: "win32",
   });
   expect(() => releaseUpdateApi.selectWindowsReleaseAsset({ ...releaseFixture(digest), draft: true })).toThrow("release_not_published");
   expect(() => releaseUpdateApi.selectWindowsReleaseAsset({ ...releaseFixture(digest), prerelease: true })).toThrow("release_prerelease_unsupported");
   expect(() => releaseUpdateApi.selectWindowsReleaseAsset({ ...releaseFixture(digest), tag_name: "latest" })).toThrow("release_tag_invalid");
   expect(() => releaseUpdateApi.selectWindowsReleaseAsset({ ...releaseFixture(digest), assets: [] })).toThrow("release_asset_missing");
+});
+
+test("selects the Linux x64 archive with the matching release digest", () => {
+  if (!releaseUpdateApi) throw new Error("release_update_module_missing");
+  const digest = "b".repeat(64);
+  expect(releaseUpdateApi.selectReleaseAsset(releaseFixture(digest, "linux"), "linux")).toEqual({
+    version: "0.1.1",
+    url: "https://github.com/thienty1207/Tyranitar/releases/download/v0.1.1/tyrant-engine-0.1.1-linux-x64.tar.gz",
+    sha256: digest,
+    name: "tyrant-engine-0.1.1-linux-x64.tar.gz",
+    platform: "linux",
+  });
 });
 
 test("requires the GitHub asset SHA-256 digest and rejects tampered or untrusted package metadata", () => {
@@ -137,10 +152,11 @@ test("downloads, verifies, stages, activates, and refreshes a newer stable Windo
     activateVersion: async (version) => { calls.push(`activate:${version}`); },
     refreshDsh: async () => { calls.push("dsh"); return { status: "installed", profile: "desktop" }; },
     refreshProjects: async () => { calls.push("projects"); return [{ project_root: "D:\\project", status: "updated" }]; },
+    refreshComponents: async () => { calls.push("components"); return { status: "ready" }; },
   });
   expect(requests).toHaveLength(2);
-  expect(calls).toEqual(["install", "activate:0.1.1", "dsh", "projects"]);
-  expect(result).toMatchObject({ status: "updated", previous_version: "0.1.0", version: "0.1.1" });
+  expect(calls).toEqual(["install", "activate:0.1.1", "components", "dsh", "projects"]);
+  expect(result).toMatchObject({ status: "updated", previous_version: "0.1.0", version: "0.1.1", components: { status: "ready" } });
 });
 
 test("does not install or activate a release when its downloaded bytes fail the published digest", async () => {
@@ -174,8 +190,9 @@ test("reports already-current releases without downloading or changing the activ
     fetch: async () => { requestCount += 1; return new Response(JSON.stringify(releaseFixture(digest)), { status: 200 }); },
     installArchive: async () => { throw new Error("must_not_install"); },
     activateVersion: async () => { throw new Error("must_not_activate"); },
+    refreshComponents: async () => ({ status: "ready" }),
   });
-  expect(result).toEqual({ status: "up_to_date", previous_version: "0.1.1", version: "0.1.1" });
+  expect(result).toEqual({ status: "up_to_date", previous_version: "0.1.1", version: "0.1.1", components: { status: "ready" } });
   expect(requestCount).toBe(1);
 });
 
@@ -211,6 +228,7 @@ test("default update refreshes registered projects while preserving their vault 
     installArchive: async () => nextEngineRoot,
     activateVersion: async () => undefined,
     refreshDsh: async () => ({ status: "ready", profile: "workstation" }),
+    refreshComponents: async () => ({ status: "ready" }),
   });
 
   expect(result.projects).toEqual([{ project_root: realpathSync.native(projectRoot), status: "updated" }]);

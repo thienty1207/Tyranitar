@@ -6,14 +6,45 @@ on:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: tyrant-release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
+  prepare-upstreams:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@v6
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Install locked dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Resolve latest stable runtimes and skills
+        run: |
+          bun run scripts/refresh-runtime-manifest.ts
+          bun run scripts/refresh-vendored-skills.ts
+
+      - name: Share the upstream snapshot with platform builds
+        uses: actions/upload-artifact@v4
+        with:
+          name: tyrant-upstream-snapshot
+          path: |
+            vendor/**
+            src/routing/catalog.ts
+            src/routing/skill-integrity.ts
+          if-no-files-found: error
+          retention-days: 1
+
   windows-release:
+    needs: prepare-upstreams
     runs-on: windows-latest
     steps:
       - name: Check out tagged source
@@ -26,6 +57,20 @@ jobs:
 
       - name: Install locked dependencies
         run: bun install --frozen-lockfile
+
+      - name: Download the latest upstream snapshot
+        uses: actions/download-artifact@v4
+        with:
+          name: tyrant-upstream-snapshot
+          path: upstream-snapshot
+
+      - name: Overlay the latest upstream snapshot
+        shell: pwsh
+        run: |
+          Remove-Item -LiteralPath vendor -Recurse -Force
+          Copy-Item -LiteralPath upstream-snapshot/vendor -Destination vendor -Recurse
+          Copy-Item -LiteralPath upstream-snapshot/src/routing/catalog.ts -Destination src/routing/catalog.ts -Force
+          Copy-Item -LiteralPath upstream-snapshot/src/routing/skill-integrity.ts -Destination src/routing/skill-integrity.ts -Force
 
       - name: Typecheck
         run: bun run typecheck
@@ -44,21 +89,107 @@ jobs:
         shell: pwsh
         run: ./scripts/package-release.ps1 -ReleaseTag '${{ github.ref_name }}'
 
+      - name: Upload Windows release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: tyrant-windows-release
+          path: dist/tyrant-engine-*-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 1
+
+  linux-release:
+    needs: prepare-upstreams
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@v6
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Install locked dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Load the latest upstream snapshot
+        uses: actions/download-artifact@v4
+        with:
+          name: tyrant-upstream-snapshot
+          path: upstream-snapshot
+
+      - name: Overlay the latest upstream snapshot
+        run: |
+          rm -rf vendor
+          cp -R upstream-snapshot/vendor vendor
+          cp upstream-snapshot/src/routing/catalog.ts src/routing/catalog.ts
+          cp upstream-snapshot/src/routing/skill-integrity.ts src/routing/skill-integrity.ts
+
+      - name: Check Linux installer and package scripts
+        run: bash -n installers/install.sh installers/tyrant.sh scripts/package-release.sh
+
+      - name: Typecheck
+        run: bun run typecheck
+
+      - name: Run unit and integration tests
+        run: bun test
+
+      - name: Build host integration bundles
+        run: bun run build:integrations
+
+      - name: Package Linux x64 release
+        run: bash scripts/package-release.sh '${{ github.ref_name }}'
+
+      - name: Upload Linux release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: tyrant-linux-release
+          path: dist/tyrant-engine-*-linux-x64.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-release:
+    needs: [windows-release, linux-release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@v6
+
+      - name: Download platform release assets
+        uses: actions/download-artifact@v4
+        with:
+          pattern: tyrant-*-release
+          path: release-assets
+          merge-multiple: true
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           name: Tyrant ${{ github.ref_name }}
           body: |
-            Install on Windows x64:
+            Tyrant Engine ${{ github.ref_name }} supports Windows x64 and Linux x64.
 
+            Install the latest stable release:
+
+            **Windows PowerShell**
             ```powershell
             irm https://github.com/thienty1207/Tyranitar/releases/latest/download/install.ps1 | iex
-            tyrant setup "D:\AI-MEMORY"
             ```
 
-            In each project folder, run `tyrant init`. Future releases can be installed with `tyrant update`.
+            **Linux x64**
+            ```bash
+            curl -fsSL https://github.com/thienty1207/Tyranitar/releases/latest/download/install.sh | bash
+            ```
+
+            Then run `tyrant setup` in your AI-Memory vault folder and `tyrant init` in each project. Use `tyrant update` to install the latest Tyrant release and refresh the latest upstream runtimes and skills.
+
+            Version 0.1.2 also makes missing provider context advisory, adds task state cleanup, and documents local plaintext SQLite state.
           files: |
-            dist/tyrant-engine-*-windows-x64.zip
+            release-assets/tyrant-engine-*-windows-x64.zip
+            release-assets/tyrant-engine-*-linux-x64.tar.gz
             installers/install.ps1
+            installers/install.sh
           fail_on_unmatched_files: true
           generate_release_notes: true

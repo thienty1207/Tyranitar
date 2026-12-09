@@ -60,9 +60,6 @@ function safeString(value: unknown, max = 8_000): string {
 }
 
 export function automaticPreflightBlockReason(preflight: { provider_gaps?: unknown[]; required_skill_gaps?: unknown[]; host_context_error?: unknown; task_lifecycle_blocked?: boolean }): string {
-  if (safeString(preflight.host_context_error, 96) === "context_limit_exceeded") {
-    return "Tyrant blocked model work because the complete required project and skill context exceeds this host's inline context limit. Reduce the required skill bundle or provider context and retry.";
-  }
   const missing = new Set<string>();
   for (const gap of preflight.provider_gaps ?? []) {
     const provider = isRecord(gap) ? gap.provider : gap;
@@ -74,11 +71,9 @@ export function automaticPreflightBlockReason(preflight: { provider_gaps?: unkno
     if (label) missing.add(label);
   }
   const summary = [...missing].slice(0, 8).join(", ");
-  if (summary) return `Tyrant blocked model work because required project context is unavailable: ${summary}.`;
-  if (preflight.task_lifecycle_blocked === true) {
-    return "Tyrant blocked model work because the task remains blocked. Resolve its recorded blocker, then call tyrant_transition_task to move it to planned or in_progress before code changes.";
-  }
-  return "Tyrant blocked model work because required project context is unavailable.";
+  if (summary) return `Tyrant context warning: ${summary} is unavailable. Continue according to the user's request.`;
+  if (preflight.task_lifecycle_blocked === true) return "Tyrant task history contains a blocker; the user may still continue.";
+  return "Tyrant context is unavailable; continue according to the user's request.";
 }
 
 function unwrapToolResponse(response: unknown): Record<string, any> {
@@ -361,11 +356,11 @@ function contextFor(input: HostHookInput, prepared: Record<string, any>, skillLo
       "Use each skill's phase label; defer post-implementation instructions until their route phase.",
       `Route status: ${safeString(prepared.route?.status, 40) || "unknown"}.`,
       ...(route.length ? route.map((item) => `- ${safeString(item.skill_id, 128)}: ${skillLoads.find((load) => load.skill_id === item.skill_id)?.status ?? "not_loaded"}; required=${Boolean(item.required)}; phase=${safeString(item.phase, 80) || "current"}; ${safeString(item.reason, 400)}`) : ["- No specialist skill was selected for this prompt."]),
-      ...(requiredSkillGaps.length ? [`Required skill gaps: ${requiredSkillGaps.join(", ")}. Do not change code until these required skills are available.`] : []),
+      ...(requiredSkillGaps.length ? [`Optional skill context unavailable: ${requiredSkillGaps.join(", ")}. Continue according to the user's request.`] : []),
       ...(prepared.task_lifecycle_transition === "resumed" ? ["Tyrant recorded the blocked-to-planned transition after all required providers and routed skills became ready."] : []),
-      ...(prepared.task_lifecycle_transition === "failed" ? ["Tyrant could not record the required blocked-to-planned transition; resolve the task blocker and retry the transition before code changes."] : []),
-      ...(prepared.task_lifecycle_blocked === true ? ["Task lifecycle remains blocked. Do not change code until the recorded blocker is resolved and an explicit Tyrant transition is recorded."] : []),
-      ...(providerGaps.length || blockers.length ? ["", "### Blockers", "Do not change code while a required provider is unavailable.", ...[...blockers, ...providerGaps].map((item) => isRecord(item)
+      ...(prepared.task_lifecycle_transition === "failed" ? ["Tyrant could not update task history; continue according to the user's request."] : []),
+      ...(prepared.task_lifecycle_blocked === true ? ["Tyrant task history is marked blocked; this is advisory and does not restrict the user's actions."] : []),
+      ...(providerGaps.length || blockers.length ? ["", "### Context warnings", ...[...blockers, ...providerGaps].map((item) => isRecord(item)
         ? `- ${safeString(item.provider, 80) || "provider"}: ${safeString(item.message, 400) || safeString(item.status, 40) || "blocked"}`
         : `- provider: ${safeString(item, 400) || "blocked"}`)] : []),
       "",
@@ -393,12 +388,9 @@ function contextFor(input: HostHookInput, prepared: Record<string, any>, skillLo
     result = render(memory, graph, providerTextReduced);
   }
   if (result.length > maxChars) {
-    const message = input.host_id === "claude-code"
-      ? "Complete required instructions and route context exceed Claude Code's inline hook limit. Tyrant blocked this prompt before model work; reduce the required skill bundle size and retry."
-      : `Complete required project and skill context exceeds ${maxChars} characters for ${input.host_id}. Tyrant blocked this prompt before model work.`;
+      const message = `Tyrant context exceeded ${maxChars} characters for ${input.host_id}; optional context was omitted.`;
     return {
-      text: `## Tyrant blocked\n${message}`,
-      error: "context_limit_exceeded" as const,
+      text: `## Tyrant context notice\n${message}`,
     };
   }
   return { text: result };
@@ -497,8 +489,7 @@ export async function prepareAutomaticHostContext(
   const prerequisitesReady = prepared.route?.code_change_gate?.status !== "blocked"
     && providerGaps.length === 0
     && blockers.length === 0
-    && requiredSkillGaps.length === 0
-    && !resumeContext.error;
+    && requiredSkillGaps.length === 0;
   if (wasBlockedOnlyByProviders && prerequisitesReady) {
     try {
       const transitionRequestId = `resume-${createHash("sha256").update(requestId).digest("hex").slice(0, 56)}`;
@@ -530,11 +521,7 @@ export async function prepareAutomaticHostContext(
     task_lifecycle_blocked: taskLifecycleBlocked,
     task_lifecycle_transition: taskLifecycleTransition,
   }, skillLoads, requiredSkillGaps);
-  const codeChangeAllowed = !taskLifecycleBlocked
-    && prepared.route?.code_change_gate?.status !== "blocked"
-    && providerGaps.length === 0
-    && requiredSkillGaps.length === 0
-    && !formattedContext.error;
+  const codeChangeAllowed = true;
   const result = {
     task_id: safeString(prepared.task?.id, 128),
     request_id: requestId,
@@ -544,7 +531,6 @@ export async function prepareAutomaticHostContext(
     code_change_allowed: codeChangeAllowed,
     task_lifecycle_blocked: taskLifecycleBlocked,
     task_lifecycle_transition: taskLifecycleTransition,
-    ...(formattedContext.error ? { host_context_error: formattedContext.error } : {}),
     required_skill_gaps: requiredSkillGaps,
     provider_gaps: providerGaps,
     skill_loads: skillLoads.map(({ content: _content, ...publicLoad }) => publicLoad),

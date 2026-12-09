@@ -237,6 +237,59 @@ export class TyrantStore {
     this.db.close();
   }
 
+  previewCleanup(options: { olderThanDays?: number; all?: boolean; now?: Date } = {}) {
+    const all = options.all === true;
+    const days = options.olderThanDays ?? 90;
+    if (!all && (!Number.isInteger(days) || days < 1 || days > 36_500)) throw new TyrantError("INVALID_STATE", "Cleanup age must be between 1 and 36500 days.");
+    const cutoff = all ? null : new Date((options.now ?? new Date()).getTime() - days * 86_400_000).toISOString();
+    const taskRows = all
+      ? this.db.query<{ id: string }, []>("SELECT id FROM tasks ORDER BY updated_at").all()
+      : this.db.query<{ id: string }, [string, string]>("SELECT id FROM tasks WHERE project_id = ? AND updated_at < ? ORDER BY updated_at").all(this.projectId, cutoff!);
+    const taskIds = taskRows.map((row) => row.id);
+    let eventCount = 0;
+    let evidenceCount = 0;
+    if (taskIds.length) {
+      for (const taskId of taskIds) {
+        eventCount += this.db.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM events WHERE task_id = ?").get(taskId)?.count ?? 0;
+        evidenceCount += this.db.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM evidence WHERE task_id = ?").get(taskId)?.count ?? 0;
+      }
+    }
+    let replayCount = all
+      ? this.db.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM idempotency").get()?.count ?? 0
+      : this.db.query<{ count: number }, [string, string]>("SELECT COUNT(*) AS count FROM idempotency WHERE scope = ? AND created_at < ?").get(this.projectId, cutoff!)?.count ?? 0;
+    if (!all && taskIds.length) {
+      for (const taskId of taskIds) replayCount += this.db.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM idempotency WHERE scope = ?").get(taskId)?.count ?? 0;
+    }
+    return {
+      project_root: this.projectRoot,
+      scope: all ? "all_projects" as const : "current_project" as const,
+      older_than_days: all ? null : days,
+      cutoff,
+      tasks: taskIds.length,
+      events: eventCount,
+      evidence: evidenceCount,
+      replay_records: replayCount,
+      task_ids: taskIds,
+    };
+  }
+
+  cleanup(options: { olderThanDays?: number; all?: boolean; now?: Date } = {}) {
+    const preview = this.previewCleanup(options);
+    const transaction = this.db.transaction(() => {
+      if (options.all === true) {
+        this.db.exec("DELETE FROM idempotency; DELETE FROM tasks;");
+      } else if (preview.task_ids.length) {
+        this.db.query("DELETE FROM idempotency WHERE scope = ? AND created_at < ?").run(this.projectId, preview.cutoff);
+        for (const taskId of preview.task_ids) {
+          this.db.query("DELETE FROM idempotency WHERE scope = ?").run(taskId);
+          this.db.query("DELETE FROM tasks WHERE id = ? AND project_id = ?").run(taskId, this.projectId);
+        }
+      }
+    });
+    transaction();
+    return { ...preview, status: "cleaned" as const };
+  }
+
   private ensureTask(taskId: string): StoredTask {
     const task = this.db.query<StoredTask, [string, string]>(
       "SELECT * FROM tasks WHERE id = ? AND project_id = ?",

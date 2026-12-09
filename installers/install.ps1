@@ -191,7 +191,7 @@ function Invoke-TyrantInstall {
     if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { throw 'release_package_invalid' }
     $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
     if ($manifest.name -cne 'tyrant-engine' -or $manifest.version -cne $asset.version) { throw 'release_package_version_mismatch' }
-    foreach ($required in @('bun.lock', 'src\cli.ts', 'src\index.ts', 'integrations\command-hook.js', 'integrations\dsh\index.js', 'vendor\skills\manifest.json')) {
+    foreach ($required in @('bun.lock', 'src\cli.ts', 'src\index.ts', 'integrations\command-hook.js', 'integrations\dsh\index.js', 'integrations\opencode\index.js', 'vendor\skills\manifest.json', 'vendor\upstream-runtimes.json', 'scripts\refresh-runtime-manifest.ts', 'scripts\refresh-vendored-skills.ts')) {
       if (-not (Test-Path -LiteralPath (Join-Path $stagePath $required) -PathType Leaf)) { throw 'release_package_payload_missing' }
     }
 
@@ -233,6 +233,20 @@ function Invoke-TyrantInstall {
     }
     Set-TyrantActiveRoot $versionPath
     Add-TyrantUserPath $binPath
+    $env:TYRANT_STATE_DIR = $InstallRoot
+    $env:TYRANT_ROOT = $versionPath
+    $env:TYRANT_BUN_PATH = $bunPath
+    Push-Location $versionPath
+    try {
+      foreach ($script in @('refresh-runtime-manifest.ts', 'refresh-vendored-skills.ts')) {
+        & $bunPath run (Join-Path $versionPath "scripts\$script")
+        if ($LASTEXITCODE -ne 0) { Write-Warning "Latest upstream refresh failed for $script; installed Tyrant remains available." }
+      }
+      & $bunPath run build:integrations
+      if ($LASTEXITCODE -ne 0) { Write-Warning 'Host integration bundles could not be refreshed; installed Tyrant remains available.' }
+      & $bunPath run (Join-Path $versionPath 'src\cli.ts') bootstrap
+      if ($LASTEXITCODE -ne 0) { Write-Warning 'Provider runtime bootstrap had gaps; run tyrant bootstrap again when network access is available.' }
+    } finally { Pop-Location }
     Write-Output "Installed Tyrant $($asset.version). Run tyrant setup from the vault folder, then run tyrant init from each project folder."
   } finally {
     Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue

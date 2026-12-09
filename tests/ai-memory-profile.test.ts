@@ -1,5 +1,4 @@
 import { expect, test } from "bun:test";
-import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -8,6 +7,7 @@ import type { VaultProfile } from "../src/setup/profiles";
 const profilesApi = await import("../src/setup/profiles").catch(() => undefined);
 const runtimeApi = await import("../src/setup/ai-memory-runtime").catch(() => undefined);
 const providerApi = await import("../src/providers/ai-memory").catch(() => undefined);
+const pinnedMemoryVersion = runtimeApi?.AI_MEMORY_PINNED_VERSION ?? "3.4.7";
 
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), "tyrant-ai-memory-profile-"));
@@ -115,19 +115,19 @@ test("AI-Memory runtime starts only the selected profile and rejects endpoint id
       endpoint: "http://127.0.0.1:49375/mcp", configPath: config.configPath,
       createdAt: "2026-11-19T00:00:00.000Z", updatedAt: "2026-11-19T00:00:00.000Z",
     };
-    const expectedVaultHash = createHash("sha256").update(f.vaultA.toLocaleLowerCase("en-US")).digest("hex");
+    const expectedVaultHash = String(runtimeApi.aiMemoryProfileIdentityMarker(profile).body.match(/vault_sha256: ([a-f0-9]{64})/)?.[1]);
     const calls: Array<{ executable: string; args: string[] }> = [];
     let probes = 0;
     const dependencies = {
       executable: "ai-memory.exe",
       runCommand: async (executable: string, args: string[]) => {
         calls.push({ executable, args });
-        return { exitCode: 0, stdout: "ai-memory 3.4.7" };
+        return { exitCode: 0, stdout: `ai-memory ${pinnedMemoryVersion}` };
       },
       probe: async () => {
         probes += 1;
         if (probes === 1) throw new Error("ai_memory_endpoint_unreachable");
-        return { serverName: "ai-memory", version: "3.4.7", profileId: profile.id, vaultHash: expectedVaultHash };
+        return { serverName: "ai-memory", version: pinnedMemoryVersion, profileId: profile.id, vaultHash: expectedVaultHash };
       },
       startServer: async (executable: string, args: string[]) => {
         calls.push({ executable, args });
@@ -140,14 +140,14 @@ test("AI-Memory runtime starts only the selected profile and rejects endpoint id
     const ensured = await runtimeApi.ensureAiMemoryProfile(profile, dependencies);
     expect(ensured.endpoint).toBe(profile.endpoint);
     expect(ensured.authStatus).toBe("ready");
-    expect(ensured.version).toBe("3.4.7");
+    expect(ensured.version).toBe(pinnedMemoryVersion);
     expect(calls.some((call) => call.args.includes("--data-dir") && call.args.includes(f.vaultA))).toBe(true);
     expect(calls.some((call) => call.args.includes("runtime-secret"))).toBe(false);
 
     await expect(runtimeApi.ensureAiMemoryProfile(profile, {
       ...dependencies,
       inspectEndpointOwner: async () => "owned",
-      probe: async () => ({ serverName: "ai-memory", version: "3.4.7", profileId: "other-profile", vaultHash: expectedVaultHash }),
+      probe: async () => ({ serverName: "ai-memory", version: pinnedMemoryVersion, profileId: "other-profile", vaultHash: expectedVaultHash }),
       startServer: async () => { throw new Error("must_not_start_after_identity_mismatch"); },
     })).rejects.toThrow("ai_memory_identity_mismatch");
   } finally {
@@ -169,9 +169,9 @@ test("AI-Memory setup refuses an endpoint owned by another vault before sending 
     let probeCalls = 0;
     await expect(runtimeApi.ensureAiMemoryProfile(profile, {
       executable: "ai-memory.exe",
-      runCommand: async () => ({ exitCode: 0, stdout: "ai-memory 3.4.7" }),
+      runCommand: async () => ({ exitCode: 0, stdout: `ai-memory ${pinnedMemoryVersion}` }),
       inspectEndpointOwner: async () => "foreign",
-      probe: async () => { probeCalls += 1; return { serverName: "ai-memory", version: "3.4.7", profileId: profile.id, vaultHash: "not-relevant" }; },
+      probe: async () => { probeCalls += 1; return { serverName: "ai-memory", version: pinnedMemoryVersion, profileId: profile.id, vaultHash: "not-relevant" }; },
       startServer: async () => { throw new Error("must_not_start_when_port_is_owned"); },
     } as any)).rejects.toThrow("ai_memory_endpoint_owner_mismatch");
     expect(probeCalls).toBe(0);
@@ -191,7 +191,7 @@ test("setup privately provisions the pinned AI-Memory binary when no system exec
       endpoint: "http://127.0.0.1:49375/mcp", configPath: config.configPath,
       createdAt: "2026-11-19T00:00:00.000Z", updatedAt: "2026-11-19T00:00:00.000Z",
     };
-    const expectedVaultHash = createHash("sha256").update(f.vaultA.toLocaleLowerCase("en-US")).digest("hex");
+    const expectedVaultHash = String(runtimeApi.aiMemoryProfileIdentityMarker(profile).body.match(/vault_sha256: ([a-f0-9]{64})/)?.[1]);
     const installedPaths: string[] = [];
     const result = await runtimeApi.ensureAiMemoryProfile(profile, {
       stateDirectory: f.stateDirectory,
@@ -200,18 +200,18 @@ test("setup privately provisions the pinned AI-Memory binary when no system exec
       resolveSystemExecutable: () => undefined,
       installRuntime: async (stateDirectory: string) => {
         installedPaths.push(stateDirectory);
-        return join(stateDirectory, "runtimes", "ai-memory", "3.4.7", "ai-memory.exe");
+        return join(stateDirectory, "runtimes", "ai-memory", pinnedMemoryVersion, "ai-memory.exe");
       },
       runCommand: async (_executable: string, args: string[]) => ({
         exitCode: 0,
-        stdout: args[0] === "--version" ? "ai-memory 3.4.7" : "initialized",
+        stdout: args[0] === "--version" ? `ai-memory ${pinnedMemoryVersion}` : "initialized",
       }),
       inspectEndpointOwner: async () => "owned",
-      probe: async () => ({ serverName: "ai-memory", version: "3.4.7", profileId: profile.id, vaultHash: expectedVaultHash }),
+      probe: async () => ({ serverName: "ai-memory", version: pinnedMemoryVersion, profileId: profile.id, vaultHash: expectedVaultHash }),
     });
 
     expect(installedPaths).toEqual([f.stateDirectory]);
-    expect(result).toMatchObject({ authStatus: "ready", version: "3.4.7" });
+    expect(result).toMatchObject({ authStatus: "ready", version: pinnedMemoryVersion });
   } finally {
     await rm(f.root, { recursive: true, force: true });
   }
@@ -225,7 +225,7 @@ test("pinned AI-Memory downloader rejects an archive that does not match the rel
     await expect(runtimeApi.installPinnedAiMemoryRuntime(f.stateDirectory, {
       platform: "win32", arch: "x64", fetcher: async () => new Response("not-a-release-archive"),
     })).rejects.toThrow("ai_memory_checksum_mismatch");
-    expect(await Bun.file(join(f.stateDirectory, "runtimes", "ai-memory", "3.4.7", "ai-memory.exe")).exists()).toBe(false);
+    expect(await Bun.file(join(f.stateDirectory, "runtimes", "ai-memory", pinnedMemoryVersion, "ai-memory.exe")).exists()).toBe(false);
   } finally {
     await rm(f.root, { recursive: true, force: true });
   }

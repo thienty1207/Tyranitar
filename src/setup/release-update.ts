@@ -11,16 +11,19 @@ import { installProjectAdapters, VerifiedPinnedSkillBundle, type ProjectAdapterH
 const OWNER = "thienty1207";
 const REPOSITORY = "Tyranitar";
 const API_URL = `https://api.github.com/repos/${OWNER}/${REPOSITORY}/releases/latest`;
-const RELEASE_ASSET = (version: string) => `tyrant-engine-${version}-windows-x64.zip`;
+const RELEASE_ASSET = (version: string, platform: "win32" | "linux") => platform === "win32"
+  ? `tyrant-engine-${version}-windows-x64.zip`
+  : `tyrant-engine-${version}-linux-x64.tar.gz`;
 const RELEASE_RECEIPT = ".tyrant-release.json";
 const MAX_RELEASE_BYTES = 256 * 1024 * 1024;
 
-export type SelectedReleaseAsset = { version: string; url: string; sha256: string };
+export type SelectedReleaseAsset = { version: string; url: string; sha256: string; name: string; platform: "win32" | "linux" };
 export type ProjectUpdateResult = { project_root: string; status: "updated" | "already_current" | "skipped"; reason?: string };
 export type UpdateResult = {
   status: "updated" | "updated_with_gaps" | "up_to_date";
   previous_version: string;
   version: string;
+  components?: Record<string, unknown>;
   dsh_plugin?: DshPluginResult;
   projects?: ProjectUpdateResult[];
 };
@@ -36,6 +39,7 @@ export type ReleaseUpdateOptions = {
   activateVersion?: (version: string, versionRoot: string, stateDirectory: string) => Promise<void>;
   refreshDsh?: (versionRoot: string, env: Record<string, string | undefined>) => Promise<DshPluginResult>;
   refreshProjects?: (versionRoot: string, stateDirectory: string) => Promise<ProjectUpdateResult[]>;
+  refreshComponents?: (versionRoot: string, stateDirectory: string, env: Record<string, string | undefined>) => Promise<Record<string, unknown>>;
 };
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -59,14 +63,15 @@ function validVersion(value: unknown): value is string {
   return typeof value === "string" && /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(value);
 }
 
-export function selectWindowsReleaseAsset(value: unknown): SelectedReleaseAsset {
+export function selectReleaseAsset(value: unknown, platform: "win32" | "linux"): SelectedReleaseAsset {
   if (!record(value) || value.draft === true) throw new Error("release_not_published");
   if (value.prerelease === true) throw new Error("release_prerelease_unsupported");
   const match = typeof value.tag_name === "string" ? /^v((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))$/.exec(value.tag_name) : null;
   if (!match || !validVersion(match[1])) throw new Error("release_tag_invalid");
   const version = match[1];
   if (!Array.isArray(value.assets)) throw new Error("release_asset_missing");
-  const asset = value.assets.find((candidate) => record(candidate) && candidate.name === RELEASE_ASSET(version));
+  const name = RELEASE_ASSET(version, platform);
+  const asset = value.assets.find((candidate) => record(candidate) && candidate.name === name);
   if (!record(asset)) throw new Error("release_asset_missing");
   if (asset.state !== "uploaded") throw new Error("release_asset_unavailable");
   const digest = typeof asset.digest === "string" ? /^sha256:([a-f0-9]{64})$/i.exec(asset.digest) : null;
@@ -76,10 +81,14 @@ export function selectWindowsReleaseAsset(value: unknown): SelectedReleaseAsset 
   try { url = new URL(asset.browser_download_url); } catch { throw new Error("release_asset_url_untrusted"); }
   const expectedPrefix = `/${OWNER}/${REPOSITORY}/releases/download/v${version}/`;
   if (url.protocol !== "https:" || url.hostname !== "github.com" || !url.pathname.startsWith(expectedPrefix)
-    || url.pathname.slice(expectedPrefix.length) !== RELEASE_ASSET(version) || url.username || url.password) {
+    || url.pathname.slice(expectedPrefix.length) !== name || url.username || url.password) {
     throw new Error("release_asset_url_untrusted");
   }
-  return { version, url: url.toString(), sha256: digest[1]!.toLowerCase() };
+  return { version, url: url.toString(), sha256: digest[1]!.toLowerCase(), name, platform };
+}
+
+export function selectWindowsReleaseAsset(value: unknown): SelectedReleaseAsset {
+  return selectReleaseAsset(value, "win32");
 }
 
 export function verifyReleaseDigest(bytes: Uint8Array, value: string): boolean {
@@ -130,7 +139,7 @@ async function verifyReleaseReceipt(root: string, asset: SelectedReleaseAsset): 
   try { value = JSON.parse(await readFile(join(root, RELEASE_RECEIPT), "utf8")) as unknown; }
   catch { throw new Error("release_version_receipt_invalid"); }
   if (!record(value) || value.schema_version !== 1 || value.version !== asset.version
-    || value.asset_name !== RELEASE_ASSET(asset.version) || value.sha256 !== asset.sha256) {
+    || value.asset_name !== asset.name || value.sha256 !== asset.sha256) {
     throw new Error("release_version_receipt_invalid");
   }
 }
@@ -152,7 +161,13 @@ async function runPowerShell(script: string, env: Record<string, string | undefi
   return stdout.trim();
 }
 
-async function listArchiveEntries(archivePath: string, env: Record<string, string | undefined>): Promise<string[]> {
+async function listArchiveEntries(archivePath: string, env: Record<string, string | undefined>, platform: "win32" | "linux"): Promise<string[]> {
+  if (platform === "linux") {
+    const child = Bun.spawn(["tar", "-tzf", archivePath], { env: stringEnvironment(env), stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const [exitCode, stdout] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+    if (exitCode !== 0) throw new Error("release_archive_invalid");
+    return stdout.split(/\r?\n/).filter(Boolean);
+  }
   const script = [
     "Add-Type -AssemblyName System.IO.Compression.FileSystem",
     "$archive = [System.IO.Compression.ZipFile]::OpenRead($env:TYRANT_RELEASE_ARCHIVE)",
@@ -165,7 +180,13 @@ async function listArchiveEntries(archivePath: string, env: Record<string, strin
   return value as string[];
 }
 
-async function extractArchive(archivePath: string, destination: string, env: Record<string, string | undefined>): Promise<void> {
+async function extractArchive(archivePath: string, destination: string, env: Record<string, string | undefined>, platform: "win32" | "linux"): Promise<void> {
+  if (platform === "linux") {
+    const child = Bun.spawn(["tar", "-xzf", archivePath, "-C", destination], { env: stringEnvironment(env), stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const [exitCode] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+    if (exitCode !== 0) throw new Error("release_archive_operation_failed");
+    return;
+  }
   const script = [
     "Add-Type -AssemblyName System.IO.Compression.FileSystem",
     "$source = [System.IO.Path]::GetFullPath($env:TYRANT_RELEASE_ARCHIVE)",
@@ -210,17 +231,25 @@ async function installArchive(
   }
 
   const temporaryRoot = join(stateDirectory, "staging", `${asset.version}-${crypto.randomUUID()}`);
-  const archivePath = join(temporaryRoot, "release.zip");
+  const archivePath = join(temporaryRoot, asset.name);
   const extractedRoot = join(temporaryRoot, "package");
   await mkdir(extractedRoot, { recursive: true });
   try {
     await writeFile(archivePath, bytes, { flag: "wx" });
-    const entries = await listArchiveEntries(archivePath, env);
+    const entries = await listArchiveEntries(archivePath, env, asset.platform);
     if (!entries.length || entries.some((entry) => !isSafeArchiveEntry(entry))) throw new Error("release_archive_path_invalid");
-    await extractArchive(archivePath, extractedRoot, env);
+    await extractArchive(archivePath, extractedRoot, env, asset.platform);
     if (await readInstalledVersion(extractedRoot) !== asset.version) throw new Error("release_package_version_mismatch");
+    const requiredFiles = [
+      "bun.lock", "src/cli.ts", "src/index.ts", "integrations/command-hook.js", "integrations/dsh/index.js",
+      "integrations/opencode/index.js", "vendor/skills/manifest.json", "vendor/upstream-runtimes.json",
+      "scripts/refresh-runtime-manifest.ts", "scripts/refresh-vendored-skills.ts",
+      asset.platform === "win32" ? "installers/tyrant.cmd" : "installers/tyrant.sh",
+    ];
+    try { await Promise.all(requiredFiles.map((path) => readFile(join(extractedRoot, path)))); }
+    catch { throw new Error("release_package_payload_missing"); }
     await installDependencies(extractedRoot, env);
-    await writeFile(join(extractedRoot, RELEASE_RECEIPT), `${JSON.stringify({ schema_version: 1, version: asset.version, asset_name: RELEASE_ASSET(asset.version), sha256: asset.sha256 }, null, 2)}\n`, { flag: "wx" });
+    await writeFile(join(extractedRoot, RELEASE_RECEIPT), `${JSON.stringify({ schema_version: 1, version: asset.version, asset_name: asset.name, sha256: asset.sha256 }, null, 2)}\n`, { flag: "wx" });
     await rename(extractedRoot, versionRoot);
     return versionRoot;
   } finally {
@@ -272,7 +301,7 @@ async function refreshRegisteredProjects(
   const verifiedSkillBundle = await VerifiedPinnedSkillBundle.load(versionRoot);
   return mapProjectsBounded(state.projects, async (project) => {
     try {
-      const selected = await resolveProjectProfile(project.project_root, { stateDirectory, env, platform: "win32" });
+      const selected = await resolveProjectProfile(project.project_root, { stateDirectory, env, platform: process.platform });
       if (!selected) {
         return { project_root: project.project_root, status: "skipped", reason: "project_binding_missing" };
       }
@@ -309,9 +338,61 @@ function safeFailure(error: unknown): string {
 
 export const RELEASE_UPDATE_METADATA_URL = API_URL;
 
+async function refreshComponents(versionRoot: string, stateDirectory: string, env: Record<string, string | undefined>): Promise<Record<string, unknown>> {
+  const bunPath = env.TYRANT_BUN_PATH?.trim() || Bun.which("bun") || process.execPath;
+  const runScript = async (name: string): Promise<string> => {
+    const child = Bun.spawn([bunPath, "run", join(versionRoot, "scripts", name)], {
+      cwd: versionRoot,
+      env: stringEnvironment({ ...env, TYRANT_STATE_DIR: stateDirectory, TYRANT_ROOT: versionRoot }),
+      stdin: "ignore", stdout: "pipe", stderr: "pipe", windowsHide: true,
+    });
+    const [exitCode] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+    return exitCode === 0 ? "ready" : "unavailable";
+  };
+  let runtimeRefresh: string;
+  try { runtimeRefresh = await runScript("refresh-runtime-manifest.ts"); }
+  catch { runtimeRefresh = "unavailable"; }
+  let skillsRefresh: string;
+  try { skillsRefresh = await runScript("refresh-vendored-skills.ts"); }
+  catch { skillsRefresh = "unavailable"; }
+  let integrationBuild: string;
+  try {
+    const build = Bun.spawn([bunPath, "run", "build:integrations"], {
+      cwd: versionRoot,
+      env: stringEnvironment({ ...env, TYRANT_STATE_DIR: stateDirectory, TYRANT_ROOT: versionRoot }),
+      stdin: "ignore", stdout: "pipe", stderr: "pipe", windowsHide: true,
+    });
+    const [exitCode] = await Promise.all([build.exited, new Response(build.stdout).text(), new Response(build.stderr).text()]);
+    integrationBuild = exitCode === 0 ? "ready" : "unavailable";
+  } catch { integrationBuild = "unavailable"; }
+  const child = Bun.spawn([bunPath, "run", join(versionRoot, "src", "cli.ts"), "bootstrap"], {
+    cwd: versionRoot,
+    env: stringEnvironment({ ...env, TYRANT_STATE_DIR: stateDirectory, TYRANT_ROOT: versionRoot }),
+    stdin: "ignore", stdout: "pipe", stderr: "pipe", windowsHide: true,
+  });
+  const [exitCode, stdout] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+  if (exitCode !== 0) return {
+    status: "ready_with_gaps", error: "component_bootstrap_failed",
+    runtime_refresh: runtimeRefresh, skills_refresh: skillsRefresh, integration_build: integrationBuild,
+  };
+  let bootstrap: Record<string, unknown>;
+  try {
+    const parsed: unknown = JSON.parse(stdout);
+    bootstrap = record(parsed) ? parsed : { status: "unavailable", error: "component_bootstrap_invalid" };
+  } catch { bootstrap = { status: "unavailable", error: "component_bootstrap_invalid" }; }
+  const ready = bootstrap.status === "ready" && runtimeRefresh === "ready" && skillsRefresh === "ready" && integrationBuild === "ready";
+  return {
+    ...bootstrap,
+    status: ready ? "ready" : "ready_with_gaps",
+    runtime_refresh: runtimeRefresh,
+    skills_refresh: skillsRefresh,
+    integration_build: integrationBuild,
+  };
+}
+
 export async function updateTyrant(options: ReleaseUpdateOptions = {}): Promise<UpdateResult> {
   const platform = options.platform ?? process.platform;
-  if (platform !== "win32") throw new Error("release_update_platform_unsupported");
+  if (platform !== "win32" && platform !== "linux") throw new Error("release_update_platform_unsupported");
   const env = options.env ?? process.env;
   const stateDirectory = resolve(options.stateDirectory ?? getTyrantUserDirectory(env, platform));
   const currentVersion = options.currentVersion ?? await readInstalledVersion(resolve(options.currentRoot ?? packageRoot()));
@@ -323,8 +404,13 @@ export async function updateTyrant(options: ReleaseUpdateOptions = {}): Promise<
   if (!metadataResponse.ok) throw new Error("release_metadata_fetch_failed");
   let metadata: unknown;
   try { metadata = await metadataResponse.json(); } catch { throw new Error("release_metadata_invalid"); }
-  const asset = selectWindowsReleaseAsset(metadata);
-  if (compareVersions(asset.version, currentVersion) <= 0) return { status: "up_to_date", previous_version: currentVersion, version: currentVersion };
+  const asset = selectReleaseAsset(metadata, platform);
+  if (compareVersions(asset.version, currentVersion) <= 0) {
+    let components: Record<string, unknown>;
+    try { components = await (options.refreshComponents ?? refreshComponents)(resolve(options.currentRoot ?? packageRoot()), stateDirectory, env); }
+    catch { components = { status: "unavailable", error: "component_bootstrap_failed" }; }
+    return { status: "up_to_date", previous_version: currentVersion, version: currentVersion, components };
+  }
 
   let archiveResponse: Response;
   try { archiveResponse = await fetcher(asset.url, { headers: { "User-Agent": "Tyrant-Engine" }, signal: AbortSignal.timeout(120_000) }); }
@@ -340,6 +426,10 @@ export async function updateTyrant(options: ReleaseUpdateOptions = {}): Promise<
   const versionRoot = await (options.installArchive ?? ((selected, archive, state) => installArchive(selected, archive, state, env)))(asset, bytes, stateDirectory);
   await (options.activateVersion ?? ((version, root, state) => activateVersion(root, state)))(asset.version, versionRoot, stateDirectory);
 
+  let components: Record<string, unknown>;
+  try { components = await (options.refreshComponents ?? refreshComponents)(versionRoot, stateDirectory, env); }
+  catch { components = { status: "unavailable", error: "component_bootstrap_failed" }; }
+
   let dshPlugin: DshPluginResult;
   try { dshPlugin = await (options.refreshDsh ?? ((root, currentEnv) => refreshDsh(root, stateDirectory, currentEnv)))(versionRoot, env); }
   catch { dshPlugin = { status: "not_detected", profile: env.TYRANT_DSH_PROFILE?.trim() || "desktop" }; }
@@ -348,10 +438,12 @@ export async function updateTyrant(options: ReleaseUpdateOptions = {}): Promise<
   catch { projects = [{ project_root: "", status: "skipped", reason: "project_refresh_failed" }]; }
   const dshGap = dshPlugin.status === "not_detected";
   const projectGap = projects?.some((project) => project.status === "skipped") ?? false;
+  const componentGap = components.status !== "ready";
   return {
-    status: dshGap || projectGap ? "updated_with_gaps" : "updated",
+    status: dshGap || projectGap || componentGap ? "updated_with_gaps" : "updated",
     previous_version: currentVersion,
     version: asset.version,
+    components,
     dsh_plugin: dshPlugin,
     ...(projects ? { projects } : {}),
   };

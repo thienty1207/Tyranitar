@@ -19,7 +19,7 @@ if ($ReleaseTag -cne $expectedTag) { throw 'release_tag_version_mismatch' }
 $required = @(
   'package.json', 'bun.lock', 'README.md', 'LICENSE', 'src\cli.ts', 'src\index.ts',
   'integrations\command-hook.js', 'integrations\dsh\index.js', 'integrations\opencode\index.js',
-  'vendor\skills\manifest.json', 'installers\tyrant.cmd'
+  'vendor\skills\manifest.json', 'vendor\upstream-runtimes.json', 'scripts\refresh-runtime-manifest.ts', 'scripts\refresh-vendored-skills.ts', 'installers\tyrant.cmd'
 )
 foreach ($path in $required) {
   if (-not (Test-Path -LiteralPath (Join-Path $RepositoryRoot $path) -PathType Leaf)) {
@@ -48,6 +48,10 @@ try {
   }
   New-Item -ItemType Directory -Path (Join-Path $stageRoot 'installers') | Out-Null
   Copy-Item -LiteralPath (Join-Path $RepositoryRoot 'installers\tyrant.cmd') -Destination (Join-Path $stageRoot 'installers\tyrant.cmd')
+  New-Item -ItemType Directory -Path (Join-Path $stageRoot 'scripts') | Out-Null
+  foreach ($file in @('refresh-runtime-manifest.ts', 'refresh-vendored-skills.ts')) {
+    Copy-Item -LiteralPath (Join-Path $RepositoryRoot "scripts\$file") -Destination (Join-Path $stageRoot "scripts\$file")
+  }
 
   $unexpectedNodeModules = Get-ChildItem -LiteralPath $stageRoot -Directory -Recurse -Force | Where-Object { $_.Name -ceq 'node_modules' }
   if ($unexpectedNodeModules) { throw 'release_archive_contains_node_modules' }
@@ -61,7 +65,7 @@ try {
         throw 'release_archive_path_invalid'
       }
     }
-    foreach ($path in @('package.json', 'bun.lock', 'src/cli.ts', 'src/index.ts', 'integrations/command-hook.js', 'integrations/dsh/index.js', 'vendor/skills/manifest.json', 'installers/tyrant.cmd')) {
+    foreach ($path in @('package.json', 'bun.lock', 'src/cli.ts', 'src/index.ts', 'integrations/command-hook.js', 'integrations/dsh/index.js', 'vendor/skills/manifest.json', 'vendor/upstream-runtimes.json', 'scripts/refresh-runtime-manifest.ts', 'scripts/refresh-vendored-skills.ts', 'installers/tyrant.cmd')) {
       if ($entries -cnotcontains $path) { throw "release_archive_payload_missing:$path" }
     }
     if ($entries | Where-Object { $_ -match '(^|/)node_modules/' -or $_ -match '(^|/)\.git/' -or $_ -match '(^|/)tests?/' }) {

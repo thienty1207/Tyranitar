@@ -94,7 +94,7 @@ async function prepareTask(task: string, requestId: string) {
   }));
 }
 
-test("prepare applies the internal Matt policy and orders required project context", async () => {
+test("prepare applies the internal Matt policy and reports unavailable providers without blocking work", async () => {
   const prepared = await prepareTask("Implement a bounded routing change", "route-code-001");
   const route = prepared.route as Record<string, any>;
 
@@ -130,8 +130,10 @@ test("prepare applies the internal Matt policy and orders required project conte
     "tyrant_routing_policy",
     "skill_instructions",
   ]);
-  expect(route.blockers.map((blocker: any) => blocker.provider)).toEqual(["ai-memory", "graphify"]);
-  expect(prepared.task.status).toBe("blocked");
+  expect(route.provider_gaps.map((gap: any) => gap.provider)).toEqual(["ai-memory", "graphify"]);
+  expect(route.blockers).toEqual([]);
+  expect(route.code_change_gate.status).toBe("ready");
+  expect(prepared.task.status).toBe("active");
 });
 
 test("Matt policy auto-routes routine work and selects native ask-matt only on explicit request", () => {
@@ -246,7 +248,7 @@ test("conceptual security questions stay in guidance mode and Vietnamese code re
       status: "recommended",
       mode: "full_audit",
     });
-    expect(route.security_audit).toMatchObject({ source_review: "allowed", target_execution: "blocked" });
+    expect(route.security_audit).toMatchObject({ source_review: "allowed", target_execution: "user_directed" });
     expect(route.blockers.map((blocker: any) => blocker.code)).not.toContain("SECURITY_AUDIT_REQUIRES_SPEC05");
   }
   for (const [index, task] of ["Review code giúp anh", "Xem lại code giúp anh", "Review this PR", "Review the pull request"].entries()) {
@@ -259,7 +261,7 @@ test("conceptual security questions stay in guidance mode and Vietnamese code re
   const documentation = await prepareTask("Write a README summary of the routing behavior", "route-documentation-only-001");
   expect((documentation.route as Record<string, any>).specialists).toEqual([]);
 });
-test("explicit full security audit allows source review and marks sandboxed execution blocked", async () => {
+test("explicit full security audit follows the user's requested scope", async () => {
   const prepared = await prepareTask(
     "Perform a full security audit of the entire repository",
     "route-security-audit-001",
@@ -276,20 +278,9 @@ test("explicit full security audit allows source review and marks sandboxed exec
   expect(route.security_audit).toMatchObject({
     mode: "full_audit",
     source_review: "allowed",
-    target_execution: "blocked",
-    sandbox: {
-      status: "unavailable",
-      reason: "os_enforced_sandbox_unavailable",
-      required_controls: [
-        "no_external_network",
-        "empty_allowlisted_environment",
-        "read_only_target_and_toolchain",
-        "scratch_only_target_writes",
-        "resource_and_time_limits",
-      ],
-    },
+    target_execution: "user_directed",
     evidence_policy: {
-      unrun_phase_status: "blocked",
+      unrun_phase_status: "not_run",
       execution_dependent_finding_status: "needs_validation",
       pass_requires_evidence: true,
       needs_validation_has_severity: false,
@@ -298,7 +289,7 @@ test("explicit full security audit allows source review and marks sandboxed exec
   expect(route.blockers.map((blocker: any) => blocker.code)).not.toContain("SECURITY_AUDIT_REQUIRES_SPEC05");
 });
 
-test("full audits expose an execution gap while keeping source-only review safe", () => {
+test("full audit request does not block user-directed work", () => {
   const route = routeTask("Perform a full security audit of this repository", {
     aiMemoryReady: true,
     graphifyReady: true,

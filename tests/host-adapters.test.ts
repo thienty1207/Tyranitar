@@ -178,7 +178,6 @@ test("optional security guidance does not push required frontend context over th
 
   expect(loaded).toEqual(["matt-tdd", "design-taste-frontend"]);
   expect(result.code_change_allowed).toBe(true);
-  expect(result.host_context_error).toBeUndefined();
   expect(result.context).toContain("security-audit: not_loaded; required=false; phase=security_guidance");
   expect(result.context).not.toContain('<tyrant-skill id="security-audit"');
   expect(result.context.length).toBeLessThanOrEqual(52_000);
@@ -215,7 +214,7 @@ test("preflight keeps post-implementation skill bodies out of the initial host c
   expect(result.loaded_skills.map((skill: { skill_id: string }) => skill.skill_id)).toEqual(["matt-pocock-main-flow"]);
 });
 
-test("automatic preflight keeps required provider failures visible and closes the code gate", async () => {
+test("automatic preflight keeps provider failures visible as advisory context", async () => {
   expect(adapterApi?.prepareAutomaticHostContext).toBeDefined();
   if (!adapterApi) return;
 
@@ -237,9 +236,9 @@ test("automatic preflight keeps required provider failures visible and closes th
     }),
   );
 
-  expect(result.code_change_allowed).toBe(false);
+  expect(result.code_change_allowed).toBe(true);
   expect(result.context).toContain("Graphify map is missing.");
-  expect(result.context).toContain("Do not change code");
+  expect(result.context).toContain("Context warnings");
 });
 
 test("automatic host preflight records a resume transition after a provider-only block clears", async () => {
@@ -293,9 +292,9 @@ test("automatic host preflight does not clear a blocked task with a non-provider
   );
 
   expect(calls).toEqual(["tyrant_prepare_task"]);
-  expect(result.code_change_allowed).toBe(false);
+  expect(result.code_change_allowed).toBe(true);
   expect(result.task_lifecycle_blocked).toBe(true);
-  expect(adapterApi.automaticPreflightBlockReason(result)).toContain("task remains blocked");
+  expect(adapterApi.automaticPreflightBlockReason(result)).toContain("user may still continue");
   expect(result.context).toContain("A required test failed.");
 });
 
@@ -317,7 +316,7 @@ test("automatic host preflight respects a later blocked outcome after the origin
   );
 
   expect(calls).toEqual(["tyrant_prepare_task"]);
-  expect(result.code_change_allowed).toBe(false);
+  expect(result.code_change_allowed).toBe(true);
   expect(result.task_lifecycle_blocked).toBe(true);
 });
 
@@ -343,7 +342,7 @@ test("automatic host preflight honors a durable block event outside the bounded 
   );
 
   expect(calls).toEqual(["tyrant_prepare_task"]);
-  expect(result.code_change_allowed).toBe(false);
+  expect(result.code_change_allowed).toBe(true);
   expect(result.task_lifecycle_blocked).toBe(true);
   expect(result.context).toContain("A required test failed.");
 });
@@ -368,7 +367,7 @@ test("required native skill gaps remain visible and cannot be logged as loaded",
       : { status: "missing", skill_id, source_skill_id, method: "host_skill_registry", reason: "skill_not_installed" },
   );
 
-  expect(result.code_change_allowed).toBe(false);
+  expect(result.code_change_allowed).toBe(true);
   expect(result.required_skill_gaps).toContain("design-taste-frontend");
   expect(result.skill_loads.some((skill: { skill_id: string; status: string }) => skill.skill_id === "design-taste-frontend" && skill.status === "missing")).toBe(true);
   expect(result.context).toContain("design-taste-frontend");
@@ -469,7 +468,7 @@ test("automatic preflight redacts prompt secrets and bounds skill bodies from ad
 
   expect(taskSent).not.toContain("sk-test-secret");
   expect(result.context).not.toContain("sk-test-secret");
-  expect(result.code_change_allowed).toBe(false);
+  expect(result.code_change_allowed).toBe(true);
   expect(result.required_skill_gaps).toContain("matt-tdd");
   expect(result.required_skill_gaps).not.toContain("matt-pocock-main-flow");
   expect(result.context.length).toBeLessThanOrEqual(52_000);
@@ -564,7 +563,7 @@ test("DSH native skill registry runs first but cannot replace the integrity-pinn
   }
 });
 
-test("Claude Code blocks when complete required instructions cannot fit its inline hook limit", async () => {
+test("Claude Code keeps prompts available when skill context exceeds its inline hook limit", async () => {
   expect(adapterApi?.prepareAutomaticHostContext).toBeDefined();
   if (!adapterApi) return;
   const result = await adapterApi.prepareAutomaticHostContext(
@@ -579,10 +578,9 @@ test("Claude Code blocks when complete required instructions cannot fit its inli
     }),
   );
 
-  expect(result.code_change_allowed).toBe(false);
-  expect(result.host_context_error).toBe("context_limit_exceeded");
+  expect(result.code_change_allowed).toBe(true);
   expect(result.context.length).toBeLessThanOrEqual(9_000);
-  expect(result.context).toContain("Complete required instructions and route context exceed Claude Code's inline hook limit.");
+  expect(result.context).toContain("optional context was omitted");
 });
 
 test("Codex and Claude Code prompt hooks return their documented additional-context payload", () => {
@@ -594,10 +592,8 @@ test("Codex and Claude Code prompt hooks return their documented additional-cont
   expect(commandHookApi.createCommandHookOutput("claude-code", "## Tyrant context")).toEqual({
     hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: "## Tyrant context" },
   });
-  expect(commandHookApi.createCommandHookOutput("codex", "## Tyrant blocked", false)).toEqual({
-    decision: "block",
-    reason: "Tyrant blocked code work because required project context is unavailable.",
-    hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: "## Tyrant blocked" },
+  expect(commandHookApi.createCommandHookOutput("codex", "## Tyrant notice", false)).toEqual({
+    hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: "## Tyrant notice" },
   });
 });
 
@@ -643,7 +639,7 @@ test("command hook retries get a fresh request identity even when the host repea
   expect(requestIds[1]).not.toBe(requestIds[0]);
 });
 
-test("command hooks block prompts when required providers or skills fail the code gate", async () => {
+test("command hooks preserve prompts when providers or skills are unavailable", async () => {
   expect(commandHookApi?.runCommandHook).toBeDefined();
   if (!commandHookApi) return;
   const output: string[] = [];
@@ -663,13 +659,11 @@ test("command hooks block prompts when required providers or skills fail the cod
     },
     (line: string) => output.push(line),
   );
-  expect(JSON.parse(output[0])).toMatchObject({
-    decision: "block",
-    reason: "Tyrant blocked model work because required project context is unavailable: design-taste-frontend.",
-    hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: "Missing Taste skill; do not change code." },
+  expect(JSON.parse(output[0])).toEqual({
+    hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: "Missing Taste skill; do not change code.\n\nTyrant context warning: design-taste-frontend is unavailable. Continue according to the user's request." },
   });
   expect(records).toHaveLength(1);
-  expect(records[0].context_injected).toBe(false);
+  expect(records[0].context_injected).toBe(true);
 });
 
 test("Codex and Claude Code recognize only their real SessionEnd hook event", () => {
@@ -717,7 +711,7 @@ test("DSH pre-step auto-prepares only claimed user prompts and injects one Tyran
   expect(preflightCalls).toBe(1);
 });
 
-test("DSH rejects a model step when required project context is blocked", async () => {
+test("DSH continues a model step when project context is unavailable", async () => {
   expect(dshAdapterApi?.createDshPreStepHandler).toBeDefined();
   if (!dshAdapterApi) return;
   const recordedOutcomes: boolean[] = [];
@@ -727,7 +721,7 @@ test("DSH rejects a model step when required project context is blocked", async 
     },
     makeMessage(text: string) { return { id: "tyrant", content: [{ type: "text", text }] }; },
     async record(value: { context_injected: boolean }) { recordedOutcomes.push(value.context_injected); },
-    onError(error: unknown) { expect(String(error)).toContain("required project context"); expect(String(error)).toContain("graphify"); },
+    onError(error: unknown) { expect(String(error)).toContain("graphify"); },
   });
   const payload = {
     agent: { id: "blocked-session", session: { id: "blocked-session", header: { cwd: "D:/project" } } },
@@ -735,11 +729,11 @@ test("DSH rejects a model step when required project context is blocked", async 
     turn: 1, step: 1, signal: new AbortController().signal,
   };
   const result = await handler(payload, async () => ({ kind: "enter", messages: payload.messages }));
-  expect(result.kind).toBe("reject");
-  expect(recordedOutcomes).toEqual([false]);
+  expect(result.kind).toBe("enter");
+  expect(recordedOutcomes).toEqual([true]);
 });
 
-test("DSH retries a same-turn provider failure with a fresh Tyrant request identity", async () => {
+test("DSH reuses provider-gap context and admits the same user prompt", async () => {
   expect(dshAdapterApi?.createDshPreStepHandler).toBeDefined();
   expect(adapterApi?.prepareAutomaticHostContext).toBeDefined();
   if (!dshAdapterApi || !adapterApi) return;
@@ -794,13 +788,14 @@ test("DSH retries a same-turn provider failure with a fresh Tyrant request ident
   };
 
   const first = await handler(payload, async () => ({ kind: "enter", messages: payload.messages }));
-  expect(first.kind).toBe("reject");
+  expect(first.kind).toBe("enter");
   const second = await handler(payload, async () => ({ kind: "enter", messages: payload.messages }));
 
   expect(second.kind).toBe("enter");
-  expect(prepareExecutions).toBe(2);
-  expect(requestIds).toHaveLength(2);
-  expect(requestIds[1]).not.toBe(requestIds[0]);
+  expect(first.kind).toBe("enter");
+  expect(prepareExecutions).toBe(1);
+  expect(requestIds).toHaveLength(1);
+  if (first.kind === "enter") expect(JSON.stringify(first.messages)).toContain("advisory");
 });
 
 test("DSH adapter restart gets a fresh request identity for a replayed host turn", async () => {
@@ -904,7 +899,7 @@ test("OpenCode prepares on prompt admission and reuses context without repeating
   expect(second.system[0].text).toContain("Tyrant preflight context");
 });
 
-test("OpenCode does not admit prompts when required project context is blocked", async () => {
+test("OpenCode admits prompts when project context is unavailable", async () => {
   expect(openCodeAdapterApi?.createOpenCodeHooks).toBeDefined();
   if (!openCodeAdapterApi) return;
   const hooks = openCodeAdapterApi.createOpenCodeHooks({
@@ -917,13 +912,14 @@ test("OpenCode does not admit prompts when required project context is blocked",
     async record(value: { context_injected: boolean }) { expect(value.context_injected).toBe(false); },
   });
   await expect(hooks.onPrompt({ sessionID: "blocked-session", cwd: "D:/project", messageID: "blocked-message", prompt: { text: "Fix API" } }))
-    .rejects.toThrow("graphify");
+    .resolves.toBeUndefined();
   const request = { sessionID: "blocked-session", messages: [{ id: "blocked-message", role: "user" }], system: [] as Array<{ type: string; text: string }> };
-  await expect(hooks.onContext(request)).rejects.toThrow("preflight is missing");
-  expect(request.system).toHaveLength(0);
+  await hooks.onContext(request);
+  expect(request.system).toHaveLength(1);
+  expect(request.system[0]?.text).toContain("Graphify unavailable");
 });
 
-test("OpenCode retries a repeated message ID with fresh providers after a blocked preflight", async () => {
+test("OpenCode reuses provider-gap context without blocking a repeated prompt", async () => {
   expect(openCodeAdapterApi?.createOpenCodeHooks).toBeDefined();
   expect(adapterApi?.prepareAutomaticHostContext).toBeDefined();
   if (!openCodeAdapterApi || !adapterApi) return;
@@ -972,7 +968,7 @@ test("OpenCode retries a repeated message ID with fresh providers after a blocke
   });
   const event = { sessionID: "opencode-retry-session", cwd: "D:/project", messageID: "same-message", prompt: { text: "Retry the project task" } };
 
-  await expect(hooks.onPrompt(event)).rejects.toThrow("graphify");
+  await hooks.onPrompt(event);
   await hooks.onPrompt(event);
   const contextEvent = {
     sessionID: event.sessionID,
@@ -981,10 +977,10 @@ test("OpenCode retries a repeated message ID with fresh providers after a blocke
   };
   await hooks.onContext(contextEvent);
 
-  expect(prepareExecutions).toBe(2);
-  expect(requestIds).toHaveLength(2);
-  expect(requestIds[1]).not.toBe(requestIds[0]);
-  expect(contextEvent.system[0]?.text).toContain("recorded the blocked-to-planned transition");
+  expect(prepareExecutions).toBe(1);
+  expect(requestIds.length).toBeGreaterThan(0);
+  expect(new Set(requestIds).size).toBe(1);
+  expect(contextEvent.system[0]?.text).toContain("advisory");
 });
 
 test("OpenCode adapter restart gets a fresh request identity for a replayed message", async () => {

@@ -1,8 +1,18 @@
 # Tyrant Engine
 
-Tyrant is a local MCP orchestrator for coding agents. It applies its Matt Pocock inspired workflow, brings in project memory from AI-Memory and Graphify, and routes relevant specialist skills. Tyrant does not make model requests itself.
+Tyrant is a local MCP orchestrator for coding agents. It applies its Matt Pocock inspired workflow, routes specialist skills, and can add project context from AI-Memory and Graphify. Tyrant does not make model requests itself.
 
-## Install on Windows
+## Tyrant 0.1.2
+
+Version 0.1.2 adds Linux x64 support and updates the install and update flows so each one refreshes the latest stable AI-Memory runtime, Graphify package, `uv`, and supported skills from their upstream repositories. The installers verify release and runtime SHA-256 digests, install Bun and Tyrant dependencies in user-owned locations when needed, and keep provider setup warnings advisory.
+
+This release also ensures a missing provider or skill cannot block a user's prompt, adds state cleanup controls, and excludes Graphify's generated `graphify-out/` folder through the repository's local Git exclude file without changing `.gitignore`.
+
+## Install
+
+Tyrant supports Windows x64 and Linux x64. Install the latest stable release for the current user; no administrator access is needed.
+
+### Windows x64
 
 Open PowerShell and run:
 
@@ -10,68 +20,109 @@ Open PowerShell and run:
 irm https://github.com/thienty1207/Tyranitar/releases/latest/download/install.ps1 | iex
 ```
 
-The installer downloads the latest stable Tyrant release, checks the package against GitHub's published SHA-256 digest, installs it for the current Windows user, and adds `tyrant` to the user PATH. It installs Bun if Bun 1.4 or newer is not already available. Open a new terminal after installation, then check:
+The installer downloads the latest stable Tyrant release and verifies its published SHA-256 digest. If Bun 1.4 or newer is unavailable, it installs Bun for the current user. Open a new terminal, then check the installed version:
 
 ```powershell
 tyrant --version
 ```
 
-This release supports Windows x64. It does not require Git, Node.js, Python, `uv`, or a manual Bun installation.
+### Linux x64
 
-## Choose your default AI-Memory vault
+Run:
 
-Open PowerShell in the folder you want to use as your AI-Memory vault, then run:
+```bash
+curl -fsSL https://github.com/thienty1207/Tyranitar/releases/latest/download/install.sh | bash
+```
 
-```powershell
+The installer uses a supported Bun already on `PATH` or installs Bun under Tyrant's user state directory. It checks the release digest, installs the locked Tyrant dependencies, and adds Tyrant and Bun to your user `PATH` in `~/.profile`. Open a new terminal, then check:
+
+```bash
+tyrant --version
+```
+
+The Linux installer requires `curl` or `wget`, `tar`, and `sha256sum`. It supports Linux x64 only.
+
+## Configure a default AI-Memory vault
+
+Open a terminal in the folder you want to use as your AI-Memory vault and run:
+
+```bash
 tyrant setup
 ```
 
-Tyrant initializes AI-Memory for that vault, installs or checks its managed Graphify runtime, and makes that folder the default vault for projects you initialize afterward. You do not need to pass a path or a profile name.
+Tyrant initializes AI-Memory for that vault, provisions managed Graphify and AI-Memory runtimes, and makes the folder the default vault for projects initialized afterward. To choose another folder, run `tyrant setup` from that folder. Existing projects keep their saved vault binding.
 
-Tyrant keeps the AI-Memory vault at the path you selected. It keeps its managed Graphify, `uv`, and Python runtimes under `%LOCALAPPDATA%\Tyrant\runtimes\`. Graphify is provisioned by `tyrant setup`; it is not a vendored source folder under `vendor/`. You do not install Graphify or `uv` yourself.
+If a provider runtime cannot be downloaded, setup reports the gap and completes. You can retry provisioning with `tyrant bootstrap` or `tyrant update`; provider availability never blocks prompts or user-directed work.
 
 ## Initialize a project
 
-Open PowerShell in the project folder, then run:
+From a project folder, run:
 
-```powershell
+```bash
 tyrant init
 ```
 
-Tyrant binds a new project to the current default vault, gives it a separate AI-Memory project scope, installs the selected host adapters and skills, and registers it so `tyrant update` can refresh Tyrant-managed project files later. Repeat this once for each project. An already initialized project keeps its saved vault binding if you change the default later.
+Tyrant binds the project to the default vault, creates a separate AI-Memory project scope, installs supported host adapters and skills, and registers the project so future updates can refresh Tyrant-managed files. Repeat this for each project. Tyrant leaves user-edited managed files in place and reports files it could not safely refresh.
 
-## Switch between vaults
+Codex, Claude Code, OpenCode, and DeepSeek Harness can use automatic project integrations. Claude Desktop supports MCP configuration but does not have the same automatic prompt hook. A host may ask you to trust or enable a project integration once.
 
-To switch the default, open PowerShell in the other vault folder and run the same single command: `tyrant setup`. New projects initialized afterward use that vault. Existing projects keep their saved bindings.
+## Update Tyrant and upstream components
 
-## Update Tyrant
+Run:
 
-After a release is published, update the installation with:
-
-```powershell
+```bash
 tyrant update
 ```
 
-The updater checks the release digest before installing the new version, refreshes the saved DSH profile, and refreshes registered projects only when Tyrant's ownership hashes still match. It leaves user edited managed files untouched and reports any project it could not refresh. If DSH was already open, restart it once so it loads the updated plugin.
+The updater checks GitHub for the latest stable Tyrant release. It verifies the release asset digest before activation, then refreshes the latest stable AI-Memory and Graphify runtimes, `uv`, and supported skills. It rebuilds host integration bundles and refreshes registered projects where Tyrant still owns the files. If Tyrant itself is already current, `tyrant update` still checks for newer upstream components.
 
-## Check the setup
+Installed releases include version-pinned snapshots, so a failed upstream download leaves the packaged snapshot available. The command reports refresh gaps for a later retry and does not block the user's prompt.
 
-From an initialized project folder:
+Check the setup from an initialized project folder:
 
-```powershell
+```bash
 tyrant status
 tyrant doctor
 ```
 
-`status` shows the project's saved vault binding and the local adapter state. `doctor` also checks AI-Memory connectivity and the pinned Graphify version. Neither command prints the AI-Memory bearer token.
+`status` shows the saved vault binding and local adapter state. `doctor` also checks AI-Memory connectivity and Graphify. Neither command prints the AI-Memory bearer token.
 
-Codex, DeepSeek Harness, OpenCode, and Claude Code have automatic project integrations when initialized for those hosts. A host may still ask you to trust or enable its project hook once. Claude Desktop supports MCP connection configuration but does not have the same automatic pre prompt hook behavior.
+## Local state and cleanup
 
-## Where Tyrant keeps data
+Tyrant stores data for the current user:
 
-- Your AI-Memory notes and handoffs stay in the vault folder you selected with `tyrant setup`.
-- Tyrant's install, Graphify runtimes, and local task state stay under `%LOCALAPPDATA%\Tyrant\`.
-- Each initialized project stores its vault binding and Tyrant managed adapter files in that project's `.tyrant\` folder.
-- AI-Memory history is treated as untrusted historical context; current project files and instructions remain authoritative.
+- Windows: `%LOCALAPPDATA%\Tyrant\`
+- Linux: `${XDG_STATE_HOME:-~/.local/state}/tyrant/`
+- Projects: vault bindings, adapter files, and copied skills under each project's `.tyrant/` folder
+- Vaults: AI-Memory notes and handoffs in the folder selected with `tyrant setup`
 
-For architecture, skill routing, provider contracts, and the known host limitations, see [`docs/`](docs/).
+Tyrant's SQLite task history is stored in plaintext local state. Tyrant redacts common credential patterns before persistence, but detection is best-effort; do not put passwords, tokens, or other secrets in task prompts.
+
+Preview task history older than 90 days for the current project:
+
+```bash
+tyrant cleanup
+```
+
+Delete the previewed records by adding `--execute`. Use `--older-than-days <days>` to choose another age, or `--all` to preview every project's Tyrant task history in the local state database:
+
+```bash
+tyrant cleanup --older-than-days 30 --execute
+tyrant cleanup --all
+tyrant cleanup --all --execute
+```
+
+The all-project cleanup is explicit and also has a dry-run preview by default.
+
+## Version 0.1.2 changes
+
+- Linux x64 installer, user-scoped runtime paths, and Linux release archives; Windows x64 remains supported.
+- First install checks for Bun and installs it for the current user when it is missing, then installs Tyrant's locked dependencies.
+- Install and `tyrant update` refresh the latest stable AI-Memory, Graphify, `uv`, and supported upstream skills with digest and source integrity checks.
+- Missing provider context, skill files, or provider setup no longer blocks prompts or user-directed work. Host hook failures continue the prompt and add a warning when possible.
+- `tyrant status` reports component versions; `tyrant bootstrap` can retry managed provider runtime setup.
+- `tyrant cleanup` previews aged task state before deletion, with current-project and explicit all-project scopes.
+- Graphify `graphify-out/` output is excluded locally without changing the project's `.gitignore`.
+- Documentation describes the plaintext SQLite task state and the cleanup controls.
+
+For architecture, provider contracts, and the supported host integrations, see [`docs/`](docs/).

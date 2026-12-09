@@ -43,7 +43,7 @@ export function apply(ctx: DshPluginContext): void {
     try {
       await ensureAgentTools(agent);
     } catch {
-      console.error("[tyrant] DSH could not register Tyrant tools in this agent scope; the first model step will be blocked.");
+      console.error("[tyrant] Tyrant tools are unavailable in this agent scope; the user's prompt will continue without Tyrant context.");
     }
   });
   const handler = createDshPreStepHandler({
@@ -73,10 +73,10 @@ export function apply(ctx: DshPluginContext): void {
       await Promise.allSettled(recordings);
     },
     onError(error) {
-      const message = error instanceof Error && error.message.startsWith("Tyrant blocked model work because required project context is unavailable")
+      const message = error instanceof Error && error.message.startsWith("Tyrant context warning:")
         ? error.message
-        : "Tyrant preflight failed; the model step was not admitted. Check the task checkpoint for the blocker.";
-      console.error(`[tyrant] DSH preflight stopped: ${message}`);
+        : "Tyrant context is unavailable; continuing the user's prompt without it.";
+      console.error(`[tyrant] ${message}`);
     },
   });
   ctx.on("agent/pre-step", handler);

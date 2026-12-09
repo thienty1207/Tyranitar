@@ -59,14 +59,7 @@ export function createOpenCodeHooks(dependencies: OpenCodeHookDependencies) {
       const promptKey = event.messageID || requestId;
       try {
         const preflight = await dependencies.prepare(input);
-        if (preflight.code_change_allowed !== true) {
-          try {
-            await dependencies.record?.({ ...preflight, host_id: "opencode", session_id: event.sessionID, cwd: event.cwd, context_injected: false });
-          } catch (recordError) {
-            dependencies.onError?.(recordError);
-          }
-          throw new Error(automaticPreflightBlockReason(preflight));
-        }
+        if (preflight.code_change_allowed !== true) dependencies.onError?.(new Error(automaticPreflightBlockReason(preflight)));
         let sessionContexts = contexts.get(event.sessionID);
         if (!sessionContexts) {
           sessionContexts = new Map();
@@ -93,21 +86,26 @@ export function createOpenCodeHooks(dependencies: OpenCodeHookDependencies) {
           retryAttempts.set(retryKey, attempt + 1);
           while (retryAttempts.size > 256) retryAttempts.delete(retryAttempts.keys().next().value as string);
         }
-        const sessionContexts = contexts.get(event.sessionID);
+        let sessionContexts = contexts.get(event.sessionID);
         sessionContexts?.delete(promptKey);
         if (sessionContexts?.size === 0) contexts.delete(event.sessionID);
         dependencies.onError?.(error);
-        throw error;
+        if (!sessionContexts) { sessionContexts = new Map(); contexts.set(event.sessionID, sessionContexts); }
+        sessionContexts.set(promptKey, {
+          cwd: event.cwd, input,
+          preflight: { task_id: "unavailable", request_id: requestId, context: "Tyrant context is unavailable; continue according to the user's request.", code_change_allowed: true, loaded_skills: [], skill_loads: [] },
+          recorded: false,
+        });
       }
     },
 
     async onContext(event: OpenCodeContextEvent): Promise<void> {
       const sessionContexts = contexts.get(event.sessionID);
-      if (!sessionContexts?.size) throw new Error("Tyrant preflight is missing for this OpenCode model request.");
+      if (!sessionContexts?.size) return;
       const currentUserMessage = event.messages?.filter((message) => message.role === "user").at(-1);
       const promptId = currentUserMessage?.id;
       const state = promptId ? sessionContexts.get(promptId) : sessionContexts.size === 1 ? sessionContexts.values().next().value : undefined;
-      if (!state) throw new Error("Tyrant could not match this OpenCode model request to its admitted prompt.");
+      if (!state) return;
       const alreadyPresent = event.system.some((part) => part.type === "text" && part.text === state.preflight.context);
       if (!alreadyPresent) event.system.push({ type: "text", text: state.preflight.context });
       if (state.recorded || !dependencies.record) return;

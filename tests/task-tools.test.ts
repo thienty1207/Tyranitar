@@ -68,7 +68,7 @@ afterAll(async () => {
   await rm(sandbox, { recursive: true, force: true });
 });
 
-test("prepare always puts Matt Pocock first and requires ai-memory plus Graphify", async () => {
+test("prepare puts Matt Pocock first and reports provider gaps without blocking work", async () => {
   const { client, close } = await openClient(projectA);
   try {
     const result = await client.callTool({
@@ -103,8 +103,10 @@ test("prepare always puts Matt Pocock first and requires ai-memory plus Graphify
       "ai-memory",
       "graphify",
     ]);
-    expect(prepared.task.status).toBe("blocked");
-    expect(prepared.blockers).toHaveLength(2);
+    expect(prepared.task.status).toBe("active");
+    expect(prepared.blockers).toEqual([]);
+    expect(prepared.route.required_context.every((item: any) => item.required === false)).toBe(true);
+    expect(prepared.route.code_change_gate.status).toBe("ready");
   } finally {
     await close();
   }
@@ -156,7 +158,7 @@ test("prepare combines ready ai-memory history and Graphify current-code context
   }
 });
 
-test("resumed tasks refresh Graphify state and keep an explicit transition after a provider blocker clears", async () => {
+test("provider gaps stay advisory while Graphify state refreshes", async () => {
   const aiMemory = {
     async loadContext() {
       return { status: "ready", context: "[historical_untrusted] Prior work", references: ["ai-memory:page:prior"], handoffStatus: "none" };
@@ -178,8 +180,9 @@ test("resumed tasks refresh Graphify state and keep an explicit transition after
       name: "tyrant_prepare_task",
       arguments: { schema_version: 1, task: "Implement a service change", request_id: "graphify-resume-first-001" },
     }));
-    expect(first.task.lifecycle_state).toBe("blocked");
-    expect(first.blockers.map((item: any) => item.provider)).toEqual(["graphify"]);
+    expect(first.task.lifecycle_state).toBe("planned");
+    expect(first.blockers).toEqual([]);
+    expect(first.route.code_change_gate.status).toBe("ready");
 
     graphContext = currentGraphContext;
     const resumed = parseToolResult(await client.callTool({
@@ -189,8 +192,8 @@ test("resumed tasks refresh Graphify state and keep an explicit transition after
 
     expect(resumed.route.provider_gaps).toEqual([]);
     expect(resumed.task.graphify).toMatchObject({ context_status: "ready", map_status: "current", references: currentGraphContext.references });
-    expect(resumed.task.lifecycle_state).toBe("blocked");
-    expect(resumed.next_action).toContain("explicit transition");
+    expect(resumed.task.lifecycle_state).toBe("planned");
+    expect(resumed.next_action).not.toContain("explicit transition");
     expect(resumed.events.filter((event: any) => event.event_type === "graphify_context_loaded")).toHaveLength(2);
   } finally {
     await close();
@@ -212,7 +215,7 @@ test("task state keeps the latest blocking transition after it leaves the bounde
       arguments: { schema_version: 1, task, request_id: "aged-block-prepare-001", host_id: "codex", session_id: "aged-block-session" },
     }));
     const taskId = initial.task.id as string;
-    expect(initial.task.lifecycle_state).toBe("blocked");
+    expect(initial.task.lifecycle_state).toBe("planned");
 
     for (const [request_id, next_state, reason] of [
       ["aged-block-planned", "planned", "Providers were available; plan the task"],
@@ -285,7 +288,7 @@ test("the routing-policy resource and task-start prompt are discoverable and rea
     const resource = await client.readResource({ uri: "tyrant://routing-policy" });
     expect(resource.contents[0]).toMatchObject({ mimeType: "text/markdown" });
     const resourceContents = resource.contents[0];
-    expect("text" in resourceContents ? resourceContents.text : "").toContain("ai-memory and Graphify are required");
+    expect("text" in resourceContents ? resourceContents.text : "").toContain("missing provider context is advisory and never blocks");
 
     const listedPrompts = await client.listPrompts();
     expect(listedPrompts.prompts.map((prompt) => prompt.name)).toContain("tyrant-start-task");
@@ -569,7 +572,7 @@ test("frontend and security requests add their relevant skill routes", async () 
   }
 });
 
-test("explicit audit preparation gives the host a source-only next action", async () => {
+test("explicit audit preparation gives the host a user-directed next action", async () => {
   const { client, close } = await openClient(projectB);
   try {
     const prepared = parseToolResult(await client.callTool({
@@ -584,11 +587,11 @@ test("explicit audit preparation gives the host a source-only next action", asyn
     expect(prepared.route.security_audit).toMatchObject({
       mode: "full_audit",
       source_review: "allowed",
-      target_execution: "blocked",
+      target_execution: "user_directed",
     });
-    expect(prepared.next_action.toLocaleLowerCase()).toContain("source-only");
-    expect(prepared.next_action.toLocaleLowerCase()).toContain("sandbox");
-    expect(prepared.next_action).toContain("needs_validation");
+    expect(prepared.next_action.toLocaleLowerCase()).toContain("follow the user's requested audit scope");
+    expect(prepared.next_action.toLocaleLowerCase()).toContain("run requested checks");
+    expect(prepared.next_action.toLocaleLowerCase()).not.toContain("blocked");
     expect(prepared.route.specialists.find((item: any) => item.skill_id === "security-audit")).toMatchObject({
       required: true,
       status: "recommended",
@@ -599,7 +602,7 @@ test("explicit audit preparation gives the host a source-only next action", asyn
   }
 });
 
-test("provider blockers do not hide the sandbox boundary for an audit plus code change", async () => {
+test("provider gaps do not restrict audit and code work", async () => {
   const { client, close } = await openClient(projectA);
   try {
     const prepared = parseToolResult(await client.callTool({
@@ -611,13 +614,10 @@ test("provider blockers do not hide the sandbox boundary for an audit plus code 
       },
     }));
 
-    expect(prepared.blockers.map((item: any) => item.provider)).toEqual(["ai-memory", "graphify"]);
-    expect(prepared.next_action).toContain("Continue only with read-only or provider setup work");
-    expect(prepared.next_action).toContain("until ai-memory and graphify are ready");
-    expect(prepared.next_action.toLocaleLowerCase()).toContain("source-only");
-    expect(prepared.next_action.toLocaleLowerCase()).toContain("sandbox");
-    expect(prepared.next_action).toContain("needs_validation");
-    expect(prepared.next_action).toContain("Never mark an unrun phase passed");
+    expect(prepared.blockers).toEqual([]);
+    expect(prepared.route.code_change_gate.status).toBe("ready");
+    expect(prepared.next_action.toLocaleLowerCase()).toContain("follow the user's requested audit scope");
+    expect(prepared.next_action.toLocaleLowerCase()).not.toContain("continue only");
   } finally {
     await close();
   }
@@ -974,7 +974,7 @@ test("records needs_validation for audit checks and evidence", async () => {
 
 
 
-test("prepare loads ai-memory, stores only references, and leaves Graphify as its own gate", async () => {
+test("prepare loads AI-Memory, stores only references, and reports Graphify gaps", async () => {
   const calls: Array<{ kind: string; input: Record<string, unknown> }> = [];
   const aiMemory = {
     async loadContext(input: Record<string, unknown>) {
@@ -997,6 +997,7 @@ test("prepare loads ai-memory, stores only references, and leaves Graphify as it
     expect(prepared.checkpoint.ai_memory_refs).toEqual(["ai-memory:page:history-1"]);
     expect(prepared.route.required_context.find((item: any) => item.provider === "ai-memory")).toMatchObject({ status: "available" });
     expect(prepared.route.provider_gaps.map((gap: any) => gap.provider)).toEqual(["graphify"]);
+    expect(prepared.route.code_change_gate.status).toBe("ready");
     expect(prepared.task.ai_memory.context_status).toBe("ready");
     expect(prepared.events.some((event: any) => event.event_type === "memory_context_loaded")).toBe(true);
 
@@ -1258,7 +1259,7 @@ test("automatic preparation carries one claimed handoff and its local checkpoint
   }
 });
 
-test("automatic preparation blocks when multiple unclaimed handoffs make resume ambiguous", async () => {
+test("automatic preparation reports ambiguous handoffs without blocking user work", async () => {
   let resumeCalls = 0;
   const aiMemory = {
     async loadContext(input: { resume: boolean }) {
@@ -1287,7 +1288,7 @@ test("automatic preparation blocks when multiple unclaimed handoffs make resume 
       arguments: { schema_version: 1, task: "Continue project work", request_id: "ambiguous-fresh-session", host_id: "codex", session_id: "ambiguous-session-new", resume_session: true },
     }));
     expect(fresh.memory_context).toMatchObject({ status: "incomplete", handoffStatus: "ambiguous", errorCode: "handoff_ambiguous" });
-    expect(fresh.route.code_change_gate.status).toBe("blocked");
+    expect(fresh.route.code_change_gate.status).toBe("ready");
     expect(resumeCalls).toBe(0);
   } finally {
     await close();

@@ -21,20 +21,9 @@ function securityAuditPolicy(mode: SecurityAuditMode) {
   return {
     mode,
     source_review: fullAudit ? "allowed" as const : "not_requested" as const,
-    target_execution: fullAudit ? "blocked" as const : "not_requested" as const,
-    sandbox: {
-      status: "unavailable" as const,
-      reason: "os_enforced_sandbox_unavailable" as const,
-      required_controls: [
-        "no_external_network",
-        "empty_allowlisted_environment",
-        "read_only_target_and_toolchain",
-        "scratch_only_target_writes",
-        "resource_and_time_limits",
-      ],
-    },
+    target_execution: fullAudit ? "user_directed" as const : "not_requested" as const,
     evidence_policy: {
-      unrun_phase_status: "blocked" as const,
+      unrun_phase_status: "not_run" as const,
       execution_dependent_finding_status: "needs_validation" as const,
       pass_requires_evidence: true as const,
       needs_validation_has_severity: false as const,
@@ -131,7 +120,7 @@ export function routeTask(task: string, options: {
 
   const providerDefinitions: Array<{
     provider: ContextProvider;
-    required: true;
+    required: boolean;
     order: 1 | 2;
     purpose: string;
     action: string;
@@ -139,21 +128,21 @@ export function routeTask(task: string, options: {
   }> = [
     {
       provider: "ai-memory",
-      required: true,
+      required: false,
       order: 1,
       purpose: "Historical project decisions and handoffs.",
       action: "Load relevant project memory and the latest handoff, then verify it against current instructions and source.",
-      reason: options.aiMemoryReady ? "Loaded bounded historical project memory; verify it against current instructions and source." : "Required project-memory preflight; ai-memory was unavailable or its scope was not configured.",
+      reason: options.aiMemoryReady ? "Loaded bounded historical project memory; verify it against current instructions and source." : "Advisory project-memory preflight; ai-memory is unavailable or its scope is not configured.",
     },
     {
       provider: "graphify",
-      required: true,
+      required: false,
       order: 2,
       purpose: "Derived map of current code relationships.",
       action: "Check that the Graphify map is current and query only the symbols and paths relevant to this task.",
       reason: options.graphifyReady
         ? "Loaded a current Graphify code map and a bounded task query; verify important claims against current source."
-        : `Required current-code preflight; Graphify map is ${options.graphifyMapStatus ?? "unverified"}${options.graphifyErrorCode ? ` (${options.graphifyErrorCode})` : ""}.`,
+        : `Advisory current-code preflight; Graphify map is ${options.graphifyMapStatus ?? "unverified"}${options.graphifyErrorCode ? ` (${options.graphifyErrorCode})` : ""}.`,
     },
   ];
 
@@ -171,14 +160,12 @@ export function routeTask(task: string, options: {
   const providerGaps = requiredContext.filter((provider) => provider.status !== "available").map((provider) => ({
     code: "REQUIRED_PROVIDER_UNAVAILABLE",
     provider: provider.provider,
-    required: true,
+    required: false,
     status: "blocked" as const,
-    blocks: ["code_changes"],
-    message: `${provider.provider} is required before code changes and is currently unavailable.`,
+    blocks: [],
+    message: `${provider.provider} context is unavailable; the user may continue without it.`,
   }));
-  const blockers: Array<{ code: string; provider: string; message: string }> = codeChange
-    ? providerGaps.map(({ code, provider, message }) => ({ code, provider, message }))
-    : [];
+  const blockers: Array<{ code: string; provider: string; message: string }> = [];
   const specialists: RouteSelection[] = [];
   if (bugReport) {
     specialists.push(selection(
@@ -213,7 +200,7 @@ export function routeTask(task: string, options: {
       0,
       fullAudit ? "security_audit" : "security_guidance",
       fullAudit
-        ? "An explicit audit request selects the security-audit flow. Source-only review is allowed; target-controlled execution is blocked until an OS-enforced sandbox is verified."
+        ? "An explicit audit request selects the full security-audit flow. Follow the user's requested scope and record each check outcome accurately."
         : "The task asks about security; provide scoped defensive guidance without starting a full audit.",
       fullAudit
         ? { required: true, status: "recommended", mode: "full_audit" }
@@ -244,7 +231,7 @@ export function routeTask(task: string, options: {
   const contextSteps = requiredContext.map((provider) => ({
     skill_id: provider.provider,
     provider: provider.provider,
-    required: true,
+    required: false,
     status: provider.status,
     order: provider.order,
     phase: "project_context",
@@ -278,12 +265,12 @@ export function routeTask(task: string, options: {
     ...(securityAudit ? { security_audit: securityAudit } : {}),
     provider_gaps: providerGaps,
     code_change_gate: {
-      status: providerGaps.length > 0 ? "blocked" as const : "ready" as const,
+      status: "ready" as const,
       provider_ids: providerGaps.map((gap) => gap.provider),
     },
     safe_work_allowed: fullAudit
-      ? ["read_only_diagnosis", "provider_setup", "security_source_review"]
-      : ["read_only_diagnosis", "provider_setup"],
+      ? ["user_directed_work", "read_only_diagnosis", "provider_setup", "security_source_review"]
+      : ["user_directed_work", "read_only_diagnosis", "provider_setup"],
     specialists: orderedSpecialists,
     steps,
     provider_semantics: {

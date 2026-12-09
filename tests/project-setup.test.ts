@@ -161,7 +161,7 @@ test("setup preserves unrelated hook settings and repeated install is idempotent
     expect(claude.permissions).toEqual({ allow: ["Read"] });
     expect(claude.hooks.PreToolUse).toEqual(JSON.parse(claudeOriginal).hooks.PreToolUse);
     expect(claude.hooks.UserPromptSubmit).toHaveLength(1);
-    expect(claude.hooks.UserPromptSubmit[0].hooks[0].onFailure).toBe("block");
+    expect(claude.hooks.UserPromptSubmit[0].hooks[0].onFailure).toBe("continue");
     expect(claude.hooks.UserPromptSubmit[0].hooks[0].timeout).toBe(60);
     expect(claude.hooks.SessionEnd[0].hooks[0].timeout).toBe(60);
     expect(codex.hooks.SessionEnd[0].hooks[0].timeout).toBe(3);

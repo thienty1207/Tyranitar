@@ -6,6 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   getDefaultVaultProfile,
+  getTyrantUserDirectory,
   loadProfileRegistry,
   prepareVaultProfileIdentity,
   resolveProjectProfile,
@@ -18,12 +19,15 @@ import {
   type VaultProfile,
   type ProfileStoreOptions,
 } from "./setup/profiles";
-import { ensureAiMemoryProfile, readAiMemoryProfileConfig } from "./setup/ai-memory-runtime";
-import { ensureGraphifyRuntime, graphifyRuntimeStatus, type GraphifyRuntimeStatus } from "./setup/graphify-runtime";
+import { AI_MEMORY_PINNED_VERSION, ensureAiMemoryProfile, installPinnedAiMemoryRuntime, readAiMemoryProfileConfig } from "./setup/ai-memory-runtime";
+import { ensureGraphifyRuntime, graphifyRuntimeStatus, GRAPHIFY_PINNED_VERSION, type GraphifyRuntimeStatus } from "./setup/graphify-runtime";
+import { UV_PINNED_VERSION } from "./setup/graphify-runtime";
 import { ensureDshPlugin, type DshPluginResult } from "./setup/dsh-runtime";
 import { updateTyrant } from "./setup/release-update";
 import { registerInstalledProject, saveDshProfile } from "./setup/install-state";
 import { TYRANT_VERSION } from "./version";
+import { withTyrantStore } from "./state/store";
+import skillManifest from "../vendor/skills/manifest.json";
 import {
   getProjectAdapterStatus,
   installProjectAdapters,
@@ -80,6 +84,11 @@ function parseArgs(args: string[], allowedFlags: Set<string>): ParsedArgs {
       positionals.push(value);
       continue;
     }
+    if (allowedFlags.has(value) && ["--all", "--execute"].includes(value)) {
+      if (flags.has(value)) throw new Error("invalid_arguments");
+      flags.set(value, "true");
+      continue;
+    }
     if (!allowedFlags.has(value) || flags.has(value) || !args[index + 1] || args[index + 1].startsWith("--")) {
       throw new Error("invalid_arguments");
     }
@@ -89,9 +98,54 @@ function parseArgs(args: string[], allowedFlags: Set<string>): ParsedArgs {
   return { positionals, flags };
 }
 
+function cleanupState(parsed: ParsedArgs, dependencies: TyrantCliDependencies): number {
+  if (parsed.positionals.length) throw new Error("cleanup_accepts_flags_only");
+  if (parsed.flags.has("--all") && parsed.flags.has("--older-than-days")) throw new Error("cleanup_scope_conflict");
+  const all = parsed.flags.has("--all");
+  const ageValue = parsed.flags.get("--older-than-days");
+  const olderThanDays = ageValue === undefined ? 90 : Number(ageValue);
+  if (!all && (!Number.isInteger(olderThanDays) || olderThanDays < 1 || olderThanDays > 36_500)) throw new Error("cleanup_age_invalid");
+  const options = { ...(all ? { all: true } : { olderThanDays }) };
+  const result = withTyrantStore((store) => parsed.flags.has("--execute") ? store.cleanup(options) : { ...store.previewCleanup(options), status: "preview" as const }, {
+    projectRoot: dependencies.cwd,
+    stateDirectory: dependencies.stateDirectory,
+  });
+  output(dependencies, "stdout", { ...result, mode: parsed.flags.has("--execute") ? "execute" : "dry_run", note: "SQLite task history is plaintext local state; review the preview before cleanup." });
+  return 0;
+}
+
 function profileSummary(profile: VaultProfile | undefined | null) {
   if (!profile) return null;
   return { id: profile.id, name: profile.name, vault_path: profile.vaultPath, endpoint: profile.endpoint };
+}
+
+function componentVersions() {
+  return {
+    tyrant: TYRANT_VERSION,
+    ai_memory_runtime: AI_MEMORY_PINNED_VERSION,
+    graphify: GRAPHIFY_PINNED_VERSION,
+    uv: UV_PINNED_VERSION,
+    skills: (skillManifest.packages ?? []).map((pkg) => ({ repository: pkg.repository, commit: pkg.commit })),
+  };
+}
+
+async function bootstrapComponents(dependencies: TyrantCliDependencies): Promise<number> {
+  const env = dependencies.env ?? process.env;
+  let graphify: Record<string, unknown>;
+  try { graphify = await (dependencies.ensureGraphify ?? ensureGraphifyRuntime)({ stateDirectory: dependencies.stateDirectory, env }); }
+  catch (error) { graphify = { status: "unavailable", error: safeError(error) }; }
+  let aiMemory: Record<string, unknown>;
+  try {
+    const stateDirectory = dependencies.stateDirectory ?? getTyrantUserDirectory(env, process.platform);
+    const executable = await installPinnedAiMemoryRuntime(stateDirectory, { platform: process.platform, arch: process.arch });
+    aiMemory = { status: "ready", version: AI_MEMORY_PINNED_VERSION, executable };
+  } catch (error) { aiMemory = { status: "unavailable", error: safeError(error) }; }
+  output(dependencies, "stdout", {
+    status: graphify.status === "ready" && aiMemory.status === "ready" ? "ready" : "ready_with_gaps",
+    components: componentVersions(), graphify, ai_memory: aiMemory,
+    note: "Provider runtime setup is advisory; prompts remain available if a component cannot be downloaded.",
+  });
+  return 0;
 }
 
 function projectGuidance(profile: VaultProfile, scope: { workspace: string; project: string }) {
@@ -126,32 +180,36 @@ async function setupVault(parsed: ParsedArgs, dependencies: TyrantCliDependencie
     createdAt: existing?.createdAt ?? now,
     updatedAt: now,
   };
-  const graphify = await (dependencies.ensureGraphify ?? ensureGraphifyRuntime)({ stateDirectory: dependencies.stateDirectory, env });
-  if (graphify.status !== "ready" || graphify.version !== "0.9.109") throw new Error("graphify_setup_unverified");
-  const memory = await (dependencies.ensureAiMemory ?? ensureAiMemoryProfile)(draft, {
-    initialize: true, stateDirectory: dependencies.stateDirectory, env,
-  });
-  if (memory.authStatus !== "ready" || memory.version !== "3.4.7") throw new Error("ai_memory_setup_unverified");
+  let graphify: Record<string, unknown>;
+  try { graphify = await (dependencies.ensureGraphify ?? ensureGraphifyRuntime)({ stateDirectory: dependencies.stateDirectory, env }); }
+  catch (error) { graphify = { status: "unavailable", error: safeError(error) }; }
+  let memory: Awaited<ReturnType<typeof ensureAiMemoryProfile>> | undefined;
+  let memoryError: string | undefined;
+  try { memory = await (dependencies.ensureAiMemory ?? ensureAiMemoryProfile)(draft, { initialize: true, stateDirectory: dependencies.stateDirectory, env }); }
+  catch (error) { memoryError = safeError(error); }
   const dshProfile = parsed.flags.get("--dsh-profile")?.trim() || env.TYRANT_DSH_PROFILE?.trim() || "desktop";
-  const dshPlugin = await (dependencies.ensureDshPlugin ?? ensureDshPlugin)({
-    tyrantRoot: resolve(dependencies.tyrantRoot ?? packageRoot()),
-    profile: dshProfile,
-    env,
-  });
+  let dshPlugin: DshPluginResult;
+  try {
+    dshPlugin = await (dependencies.ensureDshPlugin ?? ensureDshPlugin)({
+      tyrantRoot: resolve(dependencies.tyrantRoot ?? packageRoot()), profile: dshProfile, env,
+    });
+  } catch { dshPlugin = { status: "not_detected", profile: dshProfile }; }
   await saveDshProfile(dshProfile, stateOptions(dependencies));
   const profile = await activateVaultProfile({
     id: candidate.id,
     name: candidate.name,
     vaultPath: candidate.vaultPath,
-    endpoint: memory.endpoint,
+    endpoint: memory?.endpoint ?? draft.endpoint,
     configPath: draft.configPath,
     ...(existing?.tokenFile ? { tokenFile: existing.tokenFile } : {}),
   }, stateOptions(dependencies));
   output(dependencies, "stdout", {
-    status: "ready",
+    status: memory && graphify.status === "ready" ? "ready" : "ready_with_gaps",
     active_default: profileSummary(profile),
-    ai_memory: { status: "ready", version: memory.version, authentication: "configured_from_ai_memory_config" },
-    graphify: { status: "ready", version: graphify.version, source: graphify.source },
+    ai_memory: memory
+      ? { status: "ready", version: memory.version, authentication: "configured_from_ai_memory_config" }
+      : { status: "unavailable", error: memoryError ?? "provider_unavailable" },
+    graphify,
     dsh_plugin: dshPlugin,
     note: "The active default applies to future project initialization; existing project bindings are unchanged.",
   });
@@ -209,20 +267,22 @@ async function initProject(parsed: ParsedArgs, dependencies: TyrantCliDependenci
   const preview = await (dependencies.previewAdapters ?? previewProjectAdapters)(adapters);
   if (preview.status !== "ready") throw new Error("project_adapter_preview_conflict");
 
-  const graphify = await (dependencies.ensureGraphify ?? ensureGraphifyRuntime)({ stateDirectory: dependencies.stateDirectory, env: dependencies.env ?? process.env });
-  if (graphify.status !== "ready" || graphify.version !== "0.9.109") throw new Error("graphify_not_ready");
-  const memory = await (dependencies.ensureAiMemory ?? ensureAiMemoryProfile)(profile, {
-    stateDirectory: dependencies.stateDirectory, env: dependencies.env,
-  });
-  if (memory.authStatus !== "ready" || memory.version !== "3.4.7") throw new Error("ai_memory_not_ready");
+  let graphify: Record<string, unknown>;
+  try { graphify = await (dependencies.ensureGraphify ?? ensureGraphifyRuntime)({ stateDirectory: dependencies.stateDirectory, env: dependencies.env ?? process.env }); }
+  catch (error) { graphify = { status: "unavailable", error: safeError(error) }; }
+  let memory: Awaited<ReturnType<typeof ensureAiMemoryProfile>> | undefined;
+  let memoryError: string | undefined;
+  try { memory = await (dependencies.ensureAiMemory ?? ensureAiMemoryProfile)(profile, { stateDirectory: dependencies.stateDirectory, env: dependencies.env }); }
+  catch (error) { memoryError = safeError(error); }
 
-  const dshPlugin: DshPluginResult | undefined = hosts.includes("dsh")
-    ? await (dependencies.ensureDshPlugin ?? ensureDshPlugin)({
+  let dshPlugin: DshPluginResult | undefined;
+  if (hosts.includes("dsh")) {
+    try { dshPlugin = await (dependencies.ensureDshPlugin ?? ensureDshPlugin)({
       tyrantRoot: adapters.tyrantRoot,
       profile: parsed.flags.get("--dsh-profile")?.trim() || (dependencies.env ?? process.env).TYRANT_DSH_PROFILE?.trim() || "desktop",
       env: dependencies.env ?? process.env,
-    })
-    : undefined;
+    }); } catch { dshPlugin = { status: "not_detected", profile: parsed.flags.get("--dsh-profile")?.trim() || "desktop" }; }
+  }
   const installation = await (dependencies.installAdapters ?? installProjectAdapters)({
     ...adapters,
     ...(dshPlugin ? { dshPluginStatus: dshPlugin.status } : {}),
@@ -239,8 +299,8 @@ async function initProject(parsed: ParsedArgs, dependencies: TyrantCliDependenci
   output(dependencies, "stdout", {
     status: installation.status === "manual_action_required" ? "manual_action_required" : "ready",
     binding: { profile_id: binding.profileId, profile_name: boundProfile.name, project_id: binding.projectId, scope: binding.scope },
-    ai_memory: { status: "ready", version: memory.version, authentication: "verified" },
-    graphify: { status: "ready", version: graphify.version, source: graphify.source },
+    ai_memory: memory ? { status: "ready", version: memory.version, authentication: "verified" } : { status: "unavailable", error: memoryError ?? "provider_unavailable" },
+    graphify,
     adapters: {
       ...installation,
       ...(dshPlugin ? { hosts: { ...installation.hosts, dsh: dshPlugin.status === "not_detected" ? "not_detected" : "profile_plugin_managed" } } : {}),
@@ -322,12 +382,13 @@ async function statusCommand(dependencies: TyrantCliDependencies, doctor: boolea
     selected_profile: profileSummary(profile),
     ai_memory: memoryStatus,
     graphify: graphifyReport,
+    components: componentVersions(),
     adapters,
   };
   output(dependencies, "stdout", report);
   if (!doctor) return 0;
   const memoryReady = memoryStatus.status === "ready";
-  const graphifyReady = graphify.status === "ready" && graphify.version === "0.9.109";
+  const graphifyReady = graphify.status === "ready" && graphify.version === GRAPHIFY_PINNED_VERSION;
   return memoryReady && graphifyReady ? 0 : 1;
 }
 
@@ -343,9 +404,11 @@ export async function runTyrantCli(args = process.argv.slice(2), dependencies: T
         "tyrant setup [<vault-path>] [--name <profile-label>] [--dsh-profile <name>]",
         "tyrant init [--vault <profile-label-or-id>] [--hosts <list>] [--dsh-profile <name>]",
         "tyrant update",
+        "tyrant bootstrap",
         "tyrant --version",
         "tyrant status",
         "tyrant doctor",
+        "tyrant cleanup [--older-than-days <days> | --all] [--execute]",
       ] });
       return 0;
     }
@@ -357,10 +420,15 @@ export async function runTyrantCli(args = process.argv.slice(2), dependencies: T
     }
     const allowed = operation === "setup" ? new Set(["--name", "--dsh-profile"])
       : operation === "init" ? new Set(["--vault", "--hosts", "--dsh-profile"])
+        : operation === "cleanup" ? new Set(["--older-than-days", "--all", "--execute"])
         : new Set<string>();
     const parsed = parseArgs(rest, allowed);
     if (operation === "setup") return await setupVault(parsed, dependencies);
     if (operation === "init") return await initProject(parsed, dependencies);
+    if (operation === "bootstrap") {
+      if (parsed.positionals.length) throw new Error("bootstrap_accepts_flags_only");
+      return await bootstrapComponents(dependencies);
+    }
     if (operation === "update") {
       if (parsed.positionals.length) throw new Error("update_accepts_flags_only");
       const result = await (dependencies.updateTyrant ?? updateTyrant)({
@@ -373,6 +441,7 @@ export async function runTyrantCli(args = process.argv.slice(2), dependencies: T
     }
     if (operation === "status") return await statusCommand(dependencies, false);
     if (operation === "doctor") return await statusCommand(dependencies, true);
+    if (operation === "cleanup") return cleanupState(parsed, dependencies);
     throw new Error("unknown_command");
   } catch (error) {
     output(dependencies, "stderr", { status: "blocked", error: safeError(error) });

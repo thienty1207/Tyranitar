@@ -24,9 +24,9 @@ test("user state directory and omitted setup path resolve from platform defaults
     .toBe("C:\\Users\\tester\\AppData\\Local\\Tyrant");
   expect(profilesApi.getTyrantUserDirectory({ XDG_STATE_HOME: "/tmp/state" }, "linux"))
     .toBe("/tmp/state/tyrant");
-  expect(profilesApi.resolveVaultPath(undefined, "D:\\Work\\vault"))
+  expect(profilesApi.resolveVaultPath(undefined, "D:\\Work\\vault", "win32"))
     .toBe("D:\\Work\\vault");
-  expect(profilesApi.resolveVaultPath("..\\shared", "D:\\Work\\project"))
+  expect(profilesApi.resolveVaultPath("..\\shared", "D:\\Work\\project", "win32"))
     .toBe("D:\\Work\\shared");
 });
 
