@@ -19,7 +19,7 @@
     "sync:ai-memory-tools": "bun run scripts/sync-ai-memory-tools.ts",
     "setup:project": "bun run src/adapters/project-setup.ts",
     "tyrant": "bun run src/cli.ts",
-    "test": "bun test",
+    "test": "bun test tests",
     "typecheck": "tsc --noEmit"
   },
   "dsh": {

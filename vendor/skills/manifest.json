@@ -13338,28 +13338,12 @@
       "size": 33522
     },
     {
-      "source_path": "skills/security-audit/validate-coverage-ledger.test.cjs",
-      "vendor_path": "vendor/skills/security-audit/validate-coverage-ledger.test.cjs",
-      "project_path": ".tyrant/skills/security-audit/validate-coverage-ledger.test.cjs",
-      "git_blob_sha": "b1444f57e1b021a61175733b8c356171861c8701",
-      "sha256": "cfb9df26b03469a4279a70e7664a2a5434dd6f8c2c204e91f9b0aeb9dd71e648",
-      "size": 28483
-    },
-    {
       "source_path": "skills/security-audit/validate-findings.cjs",
       "vendor_path": "vendor/skills/security-audit/validate-findings.cjs",
       "project_path": ".tyrant/skills/security-audit/validate-findings.cjs",
       "git_blob_sha": "2843feceddb7e30bf10d6e4f7bbe6640e4c57799",
       "sha256": "e85f232e36bfac0f866f244da50376692d6b45c690beadcb00608b0e6c8b5283",
       "size": 28806
-    },
-    {
-      "source_path": "skills/security-audit/validate-findings.test.cjs",
-      "vendor_path": "vendor/skills/security-audit/validate-findings.test.cjs",
-      "project_path": ".tyrant/skills/security-audit/validate-findings.test.cjs",
-      "git_blob_sha": "8d245b226bbe2fdf28b46b3203b99c2824039d2d",
-      "sha256": "b92001117a92c4161d43777a0ba2fa182a8a4d97f2304cc8c0cee5331497b73b",
-      "size": 26384
     }
   ]
 }

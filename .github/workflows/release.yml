@@ -76,7 +76,7 @@ jobs:
         run: bun run typecheck
 
       - name: Run unit and integration tests
-        run: bun test
+        run: bun run test
 
       - name: Verify PowerShell installer contract
         shell: pwsh
@@ -132,7 +132,7 @@ jobs:
         run: bun run typecheck
 
       - name: Run unit and integration tests
-        run: bun test
+        run: bun run test
 
       - name: Build host integration bundles
         run: bun run build:integrations

@@ -59,7 +59,11 @@ for (const pkg of packageSpecs) {
   if (!/^[a-f0-9]{40}$/.test(commit) || !/^[a-f0-9]{40}$/.test(treeSha)) throw new Error(`skill_commit_metadata_invalid:${pkg.repo}`);
   const tree = await json(`https://api.github.com/repos/${pkg.repo}/git/trees/${treeSha}?recursive=1`);
   if (tree.sha !== treeSha || tree.truncated || !Array.isArray(tree.tree)) throw new Error(`skill_tree_invalid:${pkg.repo}`);
-  const selected = tree.tree.filter((item: any) => item?.type === "blob" && (item.path === "LICENSE" || pkg.selected(String(item.path))));
+  // Upstream test suites are not part of a skill's runtime payload, and Bun's
+  // test discovery can execute them when scanning a Windows checkout.
+  const selected = tree.tree.filter((item: any) => item?.type === "blob"
+    && !/\.test\.[^/]+$/.test(String(item.path))
+    && (item.path === "LICENSE" || pkg.selected(String(item.path))));
   if (!selected.length || selected.length > 2_048) throw new Error(`skill_file_count_invalid:${pkg.repo}`);
   const selectedFiles = await mapLimit(selected, 24, async (item: any) => {
     const sourcePath = String(item.path);
