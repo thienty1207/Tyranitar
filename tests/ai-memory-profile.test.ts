@@ -10,6 +10,15 @@ const runtimeApi = await import("../src/setup/ai-memory-runtime").catch(() => un
 const providerApi = await import("../src/providers/ai-memory").catch(() => undefined);
 const pinnedMemoryVersion = runtimeApi?.AI_MEMORY_PINNED_VERSION ?? "3.4.7";
 
+test("Linux AI-Memory archives allow the upstream dot-slash prefix without allowing traversal", () => {
+  expect(runtimeApi?.isSafeAiMemoryTarEntry("./")).toBe(true);
+  expect(runtimeApi?.isSafeAiMemoryTarEntry("./ai-memory")).toBe(true);
+  expect(runtimeApi?.isSafeAiMemoryTarEntry("./docs/install.md")).toBe(true);
+  for (const entry of ["../escape", "./../escape", "./docs/../escape", "/absolute", "C:/escape", "./a\\..\\escape", "./docs/./file"]) {
+    expect(runtimeApi?.isSafeAiMemoryTarEntry(entry)).toBe(false);
+  }
+});
+
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), "tyrant-ai-memory-profile-"));
   const stateDirectory = join(root, "user-state");

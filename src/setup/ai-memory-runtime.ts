@@ -200,6 +200,13 @@ export function buildAiMemoryExtractionCommand(): string {
   return "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop; [System.IO.Compression.ZipFile]::ExtractToDirectory($env:TYRANT_AI_MEMORY_ARCHIVE, $env:TYRANT_AI_MEMORY_EXTRACT_TO); $files = @(Get-ChildItem -LiteralPath $env:TYRANT_AI_MEMORY_EXTRACT_TO -Recurse -File -Filter 'ai-memory.exe'); if ($files.Count -ne 1) { exit 21 }; Copy-Item -LiteralPath $files[0].FullName -Destination $env:TYRANT_AI_MEMORY_OUTPUT -Force";
 }
 
+export function isSafeAiMemoryTarEntry(entry: string): boolean {
+  if (!entry || entry.includes("\0") || entry.includes("\\") || entry.startsWith("/") || /^[A-Za-z]:/.test(entry)) return false;
+  const normalized = entry.replace(/^(?:\.\/)+/, "");
+  if (!normalized) return entry === "./";
+  return normalized.split("/").every((part) => part !== ".." && part !== ".");
+}
+
 async function verifyManagedAiMemoryRuntime(directory: string, platform: "win32" | "linux"): Promise<string | undefined> {
   const asset = AI_MEMORY_ASSETS[platform];
   const executable = join(directory, asset.executable);
@@ -286,7 +293,7 @@ export async function installPinnedAiMemoryRuntime(
       const listing = await tar("tar", ["-tzf", archivePath], sanitizedRuntimeEnvironment(process.env), 60_000, options.signal);
       if (listing.exitCode !== 0 || !listing.stdout.trim()) throw new Error("ai_memory_archive_invalid");
       const entries = listing.stdout.split(/\r?\n/).filter(Boolean);
-      if (entries.some((entry) => entry.startsWith("/") || entry.split("/").some((part) => part === ".." || part === "."))) throw new Error("ai_memory_archive_path_invalid");
+      if (entries.some((entry) => !isSafeAiMemoryTarEntry(entry))) throw new Error("ai_memory_archive_path_invalid");
       const unpacked = await tar("tar", ["-xzf", archivePath, "-C", extractionPath], sanitizedRuntimeEnvironment(process.env), 60_000, options.signal);
       if (unpacked.exitCode !== 0) throw new Error("ai_memory_extract_failed");
       const candidates: string[] = [];
