@@ -84,7 +84,7 @@ test("prints the installed release version in a copyable CLI format", async () =
   const f = await fixture("version-command");
   const { deps, output } = dependencies(f);
   expect(await runTyrantCli(["--version"], deps)).toBe(0);
-  expect(output.join("")).toBe("tyrant 0.1.3\n");
+  expect(output.join("")).toBe("tyrant 0.1.4\n");
 });
 
 test("setup without a vault path uses the current directory label and switches future project default", async () => {
