@@ -32,8 +32,16 @@ function securityAuditPolicy(mode: SecurityAuditMode) {
 }
 
 const CATALOG_BY_ID = new Map(SKILL_CATALOG.map((skill) => [skill.id, skill]));
-const CODE_CHANGE_ACTION = /\b(implement\w*|build\w*|add\w*|fix\w*|refactor\w*|write\w*|modify\w*|create\w*|delete\w*|trien khai|sua|them|tao|viet|cap nhat|xay dung|xoa)\b/;
-const NEGATED_CODE_CHANGE = /\b(?:do not|don't|dont|will not|won't|never)\b.{0,100}\b(?:edit|modify|change|write|add|create|fix|refactor|implement|delete)\b.{0,80}\b(?:code|source|files?|project|repository|repo)\b|\bkhong\b.{0,80}\b(?:sua|chinh sua|thay doi|viet|them|tao|trien khai|cap nhat|xoa)\b.{0,50}\b(?:file|code|source|du an|project|repo)\b/;
+const CODE_CHANGE_ACTION = /\b(implement\w*|build\w*|add\w*|fix\w*|refactor\w*|write\w*|modify\w*|change\w*|create\w*|delete\w*|trien khai|sua|them|tao|viet|cap nhat|xay dung|xoa)\b/;
+const NEGATED_ACTION = /\b(?:do not|don't|dont|will not|won't|never|no need to|without)\b.{0,80}\b(?:edit|modify|change|write|add|create|fix|refactor|implement|delete|audit|scan|review|use|invoke|load|call|consult)\b|\bkhong\b.{0,80}\b(?:sua|chinh sua|thay doi|viet|them|tao|trien khai|cap nhat|xoa|kiem tra|ra soat|dung|goi|mo)\b/;
+const FRONTEND_TERMS = /\b(frontend|front-end|ui|ux|css|html|react|vue|svelte|component|landing page|giao dien|trang web|man hinh|dashboard)\b/;
+const SECURITY_TERMS = /\b(security|secure|vulnerab\w*|exploit|penetration tests?|security risk|bao mat|lo hong|lo ngai bao mat)\b/;
+const CODE_TARGET = /\b(code|function|class|component|frontend|backend|api|endpoint|database|schema|route|server|mcp|provider|tool|feature|bug|module|package|tests?|config|integration|application|app|source|repository|project)\b/;
+const NON_CODE_ARTIFACT = /\b(readme|documentation|docs?|specification|spec|plan|roadmap|report|memo|email|presentation|slides|spreadsheet|adr|changelog)\b/;
+
+function intentClauses(intent: string): string[] {
+  return intent.split(/[.!?;,\n]+|\b(?:but|however|whereas|then|and then|nhung|tuy nhien|con)\b/).map((part) => part.trim()).filter(Boolean);
+}
 
 function catalogEntry(skillId: string) {
   const entry = CATALOG_BY_ID.get(skillId);
@@ -71,52 +79,50 @@ function selection(
   };
 }
 
-function hasPattern(text: string, pattern: RegExp) {
-  return pattern.test(text);
-}
-
 export function routeTask(task: string, options: {
   aiMemoryReady?: boolean;
   graphifyReady?: boolean;
+  graphifyNeeded?: boolean;
   graphifyMapStatus?: string;
   graphifyErrorCode?: string;
 } = {}) {
   const intent = foldIntent(task);
-  const frontend = hasPattern(
-    intent,
-    /\b(frontend|front-end|ui|ux|css|html|react|vue|svelte|component|landing page|giao dien|trang web|man hinh|dashboard)\b/,
-  );
-  const codeReviewRequested = /\b(code review|review (?:my |this |the )?(?:code|patch|change|implementation|pr|pull request)|(?:pr|pull request) review|xem lai (?:doan |phan |file )?(?:code|pr|pull request))\b/.test(intent);
-  const manualMattRequested = /\b(?:use|invoke|load|call|consult|run|ask|dung|goi|mo)\s+(?:the\s+)?(?:native\s+)?ask[- ]?matt\b/.test(intent)
-    || /\b(?:which|what)\s+(?:matt(?: pocock)?|ask[- ]?matt)(?:'s)?\s+(?:skill|flow|workflow)\b/.test(intent)
-    || /\b(?:skill|flow|workflow)\s+(?:cua\s+)?matt\b/.test(intent)
-    || /\b(?:hoi|hỏi)\s+matt\b/.test(intent);
-  const nonCodeArtifact = /\b(readme|documentation|docs?|specification|spec|plan|roadmap|report|memo|email|presentation|slides|spreadsheet|adr|changelog)\b/.test(intent);
-  const codeTarget = /\b(code|function|class|component|frontend|backend|api|endpoint|database|schema|route|server|mcp|provider|tool|feature|bug|module|package|tests?|config|integration|application|app|source|repository|project)\b/.test(intent);
-  const codeChange = hasPattern(intent, CODE_CHANGE_ACTION)
-    && !hasPattern(intent, NEGATED_CODE_CHANGE)
-    && (!nonCodeArtifact || codeTarget);
+  const clauses = intentClauses(intent);
+  const frontend = clauses.some((clause) => FRONTEND_TERMS.test(clause) && !NEGATED_ACTION.test(clause));
+  const codeReviewRequested = clauses.some((clause) => /\b(?:code review|review\b.{0,35}\b(?:code|patch|change|implementation|pr|pull request)|(?:pr|pull request) review|xem lai (?:doan |phan |file )?(?:code|pr|pull request))\b/.test(clause)
+    && !NEGATED_ACTION.test(clause));
+  const manualMattRequested = clauses.some((clause) => !NEGATED_ACTION.test(clause) && (
+    /\b(?:use|invoke|load|call|consult|run|ask|dung|goi|mo)\s+(?:the\s+)?(?:native\s+)?ask[- ]?matt\b/.test(clause)
+    || /\b(?:which|what)\s+(?:matt(?: pocock)?|ask[- ]?matt)(?:'s)?\s+(?:skill|flow|workflow)\b/.test(clause)
+    || /\b(?:skill|flow|workflow)\s+(?:cua\s+)?matt\b/.test(clause)
+    || /\b(?:hoi|hỏi)\s+matt\b/.test(clause)
+  ));
+  const codeChange = clauses.some((clause) => CODE_CHANGE_ACTION.test(clause)
+    && !NEGATED_ACTION.test(clause)
+    && (!NON_CODE_ARTIFACT.test(clause) || CODE_TARGET.test(clause)));
   const diagnosisRequested = /\b(investigat\w*|diagnos\w*|debug\w*|troubleshoot\w*|root cause|trace (?:the )?(?:cause|failure|problem|error))\b/.test(intent);
   const explicitProblem = /\b(bug|issue|crash|broken|regression|unexpected behavior|su co|hong|error (?:in|from|during|when|while)|(?:returned|produced|encountered) an? error)\b/.test(intent);
   const failureQuestion = /\b(?:why|reason|cause)\b.{0,80}\b(?:fail\w*|error|crash|broken|regression|blocked|timeout|loi|hong)\b/.test(intent);
   const failureBeingChanged = codeChange && /\b(error|fail\w*|failure|timeout|loi|blocked)\b/.test(intent);
   const bugReport = explicitProblem || failureQuestion || (diagnosisRequested && /\b(error|fail\w*|failure|crash|broken|regression|blocked|timeout|loi|hong|bug|issue)\b/.test(intent)) || failureBeingChanged;
-  const security = hasPattern(
-    intent,
-    /\b(security|secure|vulnerab\w*|exploit|penetration tests?|security risk|bao mat|lo hong|lo ngai bao mat)\b/,
-  );
-  const explanatoryQuestion = /^\s*(what|how|why|when|where|who)\b/.test(intent)
-    || /\b(explain|define|meaning|understand|want to know|need to know|learn about|giai thich|la gi|y nghia|tim hieu)\b/.test(intent);
-  const auditRequested = !explanatoryQuestion && (
-    /\b(perform|run|conduct|execute|carry out|start|do)\b.{0,60}\b(security audit|security scan|penetration tests?|vulnerability scan)\b/.test(intent)
-    || /^\s*(?:please\s+)?(?:audit|scan|test|check|review)\b.{0,80}\b(security|vulnerab\w*|lo hong|bao mat)\b/.test(intent)
-    || /\b(?:audit|scan|test|check|review)\b.{0,80}\b(?:this|the|my|our|entire|whole)?\s*(?:repo|repository|project|codebase|application|app|code)\b.{0,80}\b(?:for|against)\b.{0,40}\b(?:security|vulnerab\w*|lo hong|bao mat)\b/.test(intent)
-    || /\b(?:kiem tra|thuc hien|tien hanh|ra soat)\b.{0,60}\b(?:bao mat|lo hong|kiem toan)\b/.test(intent)
-    || /\b(?:i|we|you)\b.{0,16}\b(?:want|need|would like|request)\b.{0,60}\b(?:security audit|audit|penetration tests?|security scan|scan)\b/.test(intent)
-    || /\b(?:anh|em|toi|chung toi|minh)\b.{0,16}\b(?:muon|can|yeu cau|nho)\b.{0,60}\b(?:audit|kiem toan|kiem tra|ra soat|penetration tests?)\b/.test(intent)
-  );
+  const security = clauses.some((clause) => (SECURITY_TERMS.test(clause)
+    || (/\b(?:is|are|does|can|should)\b.{0,60}\b(?:safe|secure)\b/.test(clause) && CODE_TARGET.test(clause)))
+    && !/\b(?:not|no|khong)\b.{0,40}\b(?:security|secure|bao mat)\b/.test(clause));
+  const auditRequested = clauses.some((clause) => {
+    const explanationOnly = /^\s*(?:what|how|why|when|where|who|is|are|does|can|should)\b/.test(clause)
+      || /\b(?:explain|define|meaning|understand|want to know|need to know|learn about|giai thich|la gi|y nghia|tim hieu)\b/.test(clause);
+    if (explanationOnly || NEGATED_ACTION.test(clause)) return false;
+    return /\b(perform|run|conduct|execute|carry out|start|do)\b.{0,60}\b(security audit|security scan|penetration tests?|vulnerability scan)\b/.test(clause)
+      || /^\s*(?:please\s+)?(?:audit|scan|test|check|review)\b.{0,80}\b(security|vulnerab\w*|lo hong|bao mat)\b/.test(clause)
+      || /\b(?:audit|scan|test|check|review)\b.{0,80}\b(?:this|the|my|our|entire|whole)?\s*(?:repo|repository|project|codebase|application|app|code)\b.{0,80}\b(?:for|against)\b.{0,40}\b(?:security|vulnerab\w*|lo hong|bao mat)\b/.test(clause)
+      || /\b(?:kiem tra|thuc hien|tien hanh|ra soat)\b.{0,60}\b(?:bao mat|lo hong|kiem toan)\b/.test(clause)
+      || /\b(?:i|we|you)\b.{0,16}\b(?:want|need|would like|request)\b.{0,60}\b(?:security audit|audit|penetration tests?|security scan|scan)\b/.test(clause)
+      || /\b(?:anh|em|toi|chung toi|minh)\b.{0,16}\b(?:muon|can|yeu cau|nho)\b.{0,60}\b(?:audit|kiem toan|kiem tra|ra soat|penetration tests?)\b/.test(clause);
+  });
   const fullAudit = security && auditRequested;
   const securityAudit = security ? securityAuditPolicy(fullAudit ? "full_audit" : "guidance") : undefined;
+  const requiresGraphify = codeChange || bugReport || codeReviewRequested || fullAudit;
+  const graphifySkipped = (options.graphifyNeeded ?? requiresGraphify) === false;
 
   const providerDefinitions: Array<{
     provider: ContextProvider;
@@ -140,24 +146,25 @@ export function routeTask(task: string, options: {
       order: 2,
       purpose: "Derived map of current code relationships.",
       action: "Check that the Graphify map is current and query only the symbols and paths relevant to this task.",
-      reason: options.graphifyReady
-        ? "Loaded a current Graphify code map and a bounded task query; verify important claims against current source."
-        : `Advisory current-code preflight; Graphify map is ${options.graphifyMapStatus ?? "unverified"}${options.graphifyErrorCode ? ` (${options.graphifyErrorCode})` : ""}.`,
+      reason: graphifySkipped
+        ? "Graphify refresh was skipped because this task does not require current code context."
+        : options.graphifyReady
+          ? "Loaded a current Graphify code map and a bounded task query; verify important claims against current source."
+          : `Advisory current-code preflight; Graphify map is ${options.graphifyMapStatus ?? "unverified"}${options.graphifyErrorCode ? ` (${options.graphifyErrorCode})` : ""}.`,
     },
   ];
 
   const requiredContext = providerDefinitions.map((provider) => {
-    const ready = provider.provider === "ai-memory"
-      ? options.aiMemoryReady === true
-      : options.graphifyReady === true;
+    const skipped = provider.provider === "graphify" && graphifySkipped;
+    const ready = provider.provider === "ai-memory" ? options.aiMemoryReady === true : options.graphifyReady === true;
     return {
       ...provider,
       skill_id: provider.provider,
-      status: ready ? "available" as const : "blocked" as const,
+      status: skipped ? "not_required" as const : ready ? "available" as const : "blocked" as const,
       host_availability: "unknown" as const,
     };
   });
-  const providerGaps = requiredContext.filter((provider) => provider.status !== "available").map((provider) => ({
+  const providerGaps = requiredContext.filter((provider) => provider.status === "blocked").map((provider) => ({
     code: "REQUIRED_PROVIDER_UNAVAILABLE",
     provider: provider.provider,
     required: false,
@@ -264,6 +271,7 @@ export function routeTask(task: string, options: {
     required_context: requiredContext,
     ...(securityAudit ? { security_audit: securityAudit } : {}),
     provider_gaps: providerGaps,
+    requires_graphify: requiresGraphify,
     code_change_gate: {
       status: "ready" as const,
       provider_ids: providerGaps.map((gap) => gap.provider),

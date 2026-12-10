@@ -111,15 +111,7 @@ fi
 mv "$PROFILE_TMP" "$PROFILE_FILE"
 
 export TYRANT_STATE_DIR="$INSTALL_ROOT" TYRANT_ROOT="$VERSION_ROOT" TYRANT_BUN_PATH="$BUN_PATH"
-for SCRIPT in refresh-runtime-manifest.ts refresh-vendored-skills.ts; do
-  if ! "$BUN_PATH" run "$VERSION_ROOT/scripts/$SCRIPT"; then
-    echo "Tyrant installed; latest upstream refresh failed for $SCRIPT. Run tyrant update again when network access is available." >&2
-  fi
-done
-if ! (cd "$VERSION_ROOT" && "$BUN_PATH" run build:integrations); then
-  echo "Tyrant installed; host integration bundles could not be refreshed. Run tyrant update again when dependencies are available." >&2
-fi
-if ! "$BUN_PATH" run "$VERSION_ROOT/src/cli.ts" bootstrap; then
-  echo "Tyrant installed; provider runtime bootstrap had gaps. Run tyrant bootstrap again when network access is available." >&2
+if ! "$BUN_PATH" run "$VERSION_ROOT/src/cli.ts" update; then
+  echo "Tyrant installed; latest upstream refresh had gaps. Run tyrant update again when network access is available." >&2
 fi
 echo "Installed Tyrant $VERSION. Open a new terminal, then run: tyrant --version"

@@ -31,4 +31,25 @@ Assert-Equal (Test-TyrantArchiveEntry '../outside') $false 'traversal path'
 $draft = [pscustomobject]@{ tag_name = $release.tag_name; draft = $true; prerelease = $false; assets = $release.assets }
 Assert-Throws { Get-TyrantReleaseAsset $draft } 'release_not_published' 'draft release'
 
+$installerRoot = Join-Path ([IO.Path]::GetTempPath()) "tyrant-installer-contract-$([guid]::NewGuid().ToString('N'))"
+try {
+  $InstallRoot = $installerRoot
+  $versionsPath = Join-Path $installerRoot 'versions'
+  $oldRoot = Join-Path $versionsPath '0.1.2'
+  $newRoot = Join-Path $versionsPath '0.1.2-generation-test'
+  foreach ($root in @($oldRoot, $newRoot)) {
+    New-Item -ItemType Directory -Path $root -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $root 'package.json') -Value '{"name":"tyrant-engine","version":"0.1.2"}' -NoNewline
+    $receipt = [pscustomobject]@{ schema_version = 1; version = '0.1.2'; asset_name = 'tyrant-engine-0.1.2-windows-x64.zip'; sha256 = $digest }
+    Set-Content -LiteralPath (Join-Path $root '.tyrant-release.json') -Value ($receipt | ConvertTo-Json -Compress) -NoNewline
+  }
+  Set-TyrantActiveRoot $oldRoot
+  Set-TyrantActiveRoot $newRoot
+  Assert-Equal ((Get-Content -LiteralPath (Join-Path $installerRoot 'current.txt') -Raw).Trim()) ([IO.Path]::GetFullPath($newRoot)) 'atomic generation pointer replacement'
+  Assert-Equal (Test-Path -LiteralPath $oldRoot -PathType Container) $true 'prior generation retained for running readers'
+  Assert-Equal ((Get-ChildItem -LiteralPath $installerRoot -Filter '*.bak' -File).Count) 0 'activation backup cleanup'
+} finally {
+  Remove-Item -LiteralPath $installerRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 Write-Output 'Installer contract checks passed.'

@@ -101,7 +101,8 @@ test("stdio tool discovery, calls, stdout purity, and checkpoint recovery surviv
 
     const tools = await first.request({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
     const toolNames = tools?.result?.tools?.map((tool: { name: string }) => tool.name).sort() ?? [];
-    expect(toolNames).toHaveLength(36);
+    expect(toolNames).toHaveLength(37);
+    expect(toolNames).toContain("tyrant_resolve_memory_handoff");
     expect(toolNames).toEqual(expect.arrayContaining(AI_MEMORY_UPSTREAM_TOOLS.map((tool) => `tyrant_${tool.name}`)));
     expect(toolNames).toEqual(expect.arrayContaining([
       "tyrant_checkpoint",

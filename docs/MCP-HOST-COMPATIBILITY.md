@@ -24,7 +24,7 @@ Use the actual project root and Tyrant installation path. A host without a per-s
 
 ## Contract
 
-The server advertises nine core task/state tools and all 27 AI-Memory operations as `tyrant_<upstream-name>` wrappers (36 tools total; the proxy names are `tyrant_memory_*`). Examples include `tyrant_prepare_task`, `tyrant_transition_task`, `tyrant_memory_query`, `tyrant_memory_write_page`, and `tyrant_memory_forget_sweep`. Each AI-Memory wrapper keeps its pinned upstream description and JSON Schema; it uses the configured endpoint/token and applies scope defaults only where the schema supports them.
+The server advertises ten core task/state tools and all 27 AI-Memory operations as `tyrant_<upstream-name>` wrappers (37 tools total; the proxy names are `tyrant_memory_*`). Core tools include `tyrant_prepare_task`, `tyrant_transition_task`, `tyrant_resolve_memory_handoff`, and the task/checkpoint/evidence operations. Each AI-Memory wrapper keeps its pinned upstream description and JSON Schema; it uses the configured endpoint/token and applies scope defaults only where the schema supports them.
 
 - `tyrant_prepare_task`
 - `tyrant_transition_task`

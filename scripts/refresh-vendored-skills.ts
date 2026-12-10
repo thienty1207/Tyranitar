@@ -2,8 +2,10 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { recoverAtomicSnapshot, runAtomicSnapshot } from "../src/state/snapshot-transaction";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+await recoverAtomicSnapshot(root);
 const vendorRoot = join(root, "vendor", "skills");
 const packageSpecs = [
   { repo: "mattpocock/skills", license: "MIT", skill_ids: ["ask-matt", "tdd", "diagnosing-bugs", "code-review"], selected: (path: string) => /^skills\/engineering\/(ask-matt|tdd|diagnosing-bugs|code-review)\//.test(path) },
@@ -91,13 +93,6 @@ for (const pkg of packageSpecs) {
   manifestPackages.push({ repository: `https://github.com/${pkg.repo}`, commit, tree_sha: treeSha, license: pkg.license, skill_ids: pkg.skill_ids });
 }
 
-for (const directory of ["ask-matt", "tdd", "diagnosing-bugs", "code-review", "design-taste-frontend", "security-audit", "_licenses"]) await rm(join(vendorRoot, directory), { recursive: true, force: true });
-for (const download of downloads) {
-  await mkdir(dirname(download.path), { recursive: true });
-  await writeFile(download.path, download.bytes);
-}
-await writeFile(join(vendorRoot, "manifest.json"), `${JSON.stringify({ schema_version: 1, packages: manifestPackages, files: manifestFiles }, null, 2)}\n`);
-
 const catalogPath = join(root, "src", "routing", "catalog.ts");
 let catalog = await readFile(catalogPath, "utf8");
 const replacements = [
@@ -113,7 +108,6 @@ for (const replacement of replacements) {
   const sourcePattern = new RegExp(`${replacement.repository.replaceAll("/", "\\/")}/tree/[a-f0-9]{40}`, "g");
   catalog = catalog.replace(sourcePattern, `${replacement.repository}/tree/${commit}`);
 }
-await writeFile(catalogPath, catalog);
 
 const integrityPath = join(root, "src", "routing", "skill-integrity.ts");
 let integrity = await readFile(integrityPath, "utf8");
@@ -123,6 +117,31 @@ for (const [skillId, body] of selectedBodies) {
   if (!line.test(integrity)) throw new Error(`skill_hash_pin_missing:${skillId}`);
   integrity = integrity.replace(line, `$1${bodySha}$2`);
 }
-await writeFile(integrityPath, integrity);
+
+const snapshotTargets = [
+  "vendor/skills",
+  "src/routing/catalog.ts",
+  "src/routing/skill-integrity.ts",
+  "integrations/command-hook.js",
+  "integrations/dsh/index.js",
+  "integrations/opencode/index.js",
+];
+await runAtomicSnapshot(root, snapshotTargets, async () => {
+  for (const directory of ["ask-matt", "tdd", "diagnosing-bugs", "code-review", "design-taste-frontend", "security-audit", "_licenses"]) {
+    await rm(join(vendorRoot, directory), { recursive: true, force: true });
+  }
+  for (const download of downloads) {
+    await mkdir(dirname(download.path), { recursive: true });
+    await writeFile(download.path, download.bytes);
+  }
+  await writeFile(join(vendorRoot, "manifest.json"), `${JSON.stringify({ schema_version: 1, packages: manifestPackages, files: manifestFiles }, null, 2)}\n`);
+  await writeFile(catalogPath, catalog);
+  await writeFile(integrityPath, integrity);
+  const bunPath = Bun.which("bun") ?? process.execPath;
+  const build = Bun.spawn([bunPath, "run", "build:integrations"], {
+    cwd: root, stdin: "ignore", stdout: "ignore", stderr: "ignore",
+  });
+  if (await build.exited !== 0) throw new Error("skill_snapshot_integration_build_failed");
+});
 
 console.log(JSON.stringify({ packages: manifestPackages.map(({ repository, commit, tree_sha }) => ({ repository, commit, tree_sha })), files: manifestFiles.length, bytes: manifestFiles.reduce((sum, item) => sum + Number(item.size), 0) }, null, 2));

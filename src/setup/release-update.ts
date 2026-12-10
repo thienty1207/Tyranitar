@@ -7,6 +7,7 @@ import { resolveProjectProfile } from "./profiles";
 import { ensureDshPlugin, type DshPluginResult } from "./dsh-runtime";
 import { loadInstallState } from "./install-state";
 import { installProjectAdapters, VerifiedPinnedSkillBundle, type ProjectAdapterHost } from "../adapters/project-setup";
+import { runWithReleaseUpdateLock, stageReleaseGeneration } from "./release-snapshot";
 
 const OWNER = "thienty1207";
 const REPOSITORY = "Tyranitar";
@@ -241,9 +242,10 @@ async function installArchive(
     await extractArchive(archivePath, extractedRoot, env, asset.platform);
     if (await readInstalledVersion(extractedRoot) !== asset.version) throw new Error("release_package_version_mismatch");
     const requiredFiles = [
-      "bun.lock", "src/cli.ts", "src/index.ts", "integrations/command-hook.js", "integrations/dsh/index.js",
+      "provenance.json", "bun.lock", "src/cli.ts", "src/index.ts", "integrations/command-hook.js", "integrations/dsh/index.js",
       "integrations/opencode/index.js", "vendor/skills/manifest.json", "vendor/upstream-runtimes.json",
       "scripts/refresh-runtime-manifest.ts", "scripts/refresh-vendored-skills.ts",
+      "scripts/benchmark-graphify.ts",
       asset.platform === "win32" ? "installers/tyrant.cmd" : "installers/tyrant.sh",
     ];
     try { await Promise.all(requiredFiles.map((path) => readFile(join(extractedRoot, path)))); }
@@ -254,35 +256,6 @@ async function installArchive(
     return versionRoot;
   } finally {
     await rm(temporaryRoot, { recursive: true, force: true }).catch(() => undefined);
-  }
-}
-
-async function activateVersion(versionRoot: string, stateDirectory: string): Promise<void> {
-  const currentFile = join(stateDirectory, "current.txt");
-  const temporaryFile = `${currentFile}.${crypto.randomUUID()}.tmp`;
-  const backupFile = `${currentFile}.${crypto.randomUUID()}.bak`;
-  await mkdir(stateDirectory, { recursive: true });
-  await writeFile(temporaryFile, `${resolve(versionRoot)}\n`, { flag: "wx" });
-  let movedOldPointer = false;
-  try {
-    try {
-      const info = await lstat(currentFile);
-      if (!info.isFile() || info.isSymbolicLink()) throw new Error("release_active_pointer_invalid");
-      const previousRoot = resolve((await readFile(currentFile, "utf8")).trim());
-      if (!insideDirectory(join(stateDirectory, "versions"), previousRoot)) throw new Error("release_active_pointer_invalid");
-      await readInstalledVersion(previousRoot);
-      await rename(currentFile, backupFile);
-      movedOldPointer = true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-    await rename(temporaryFile, currentFile);
-    await rm(backupFile, { force: true });
-  } catch {
-    await rm(currentFile, { force: true }).catch(() => undefined);
-    if (movedOldPointer) await rename(backupFile, currentFile).catch(() => undefined);
-    await rm(temporaryFile, { force: true }).catch(() => undefined);
-    throw new Error("release_activation_failed");
   }
 }
 
@@ -331,6 +304,50 @@ async function refreshRegisteredProjects(
   });
 }
 
+export async function refreshProjectsForUpdate(
+  versionRoot: string,
+  stateDirectory: string,
+  env: Record<string, string | undefined> = process.env,
+): Promise<ProjectUpdateResult[]> {
+  return await refreshRegisteredProjects(versionRoot, stateDirectory, env);
+}
+
+async function refreshProjectsInFreshProcess(
+  versionRoot: string,
+  stateDirectory: string,
+  env: Record<string, string | undefined>,
+): Promise<ProjectUpdateResult[]> {
+  const cliPath = join(versionRoot, "src", "cli.ts");
+  const cliInfo = await lstat(cliPath).catch(() => undefined);
+  // Minimal package fixtures and legacy test roots have no CLI entry point.
+  // Real release roots always do, and must load the refreshed catalog in a new process.
+  if (!cliInfo) return await refreshRegisteredProjects(versionRoot, stateDirectory, env);
+  if (!cliInfo.isFile() || cliInfo.isSymbolicLink()) throw new Error("project_refresh_entry_invalid");
+  const bunPath = env.TYRANT_BUN_PATH?.trim() || Bun.which("bun") || process.execPath;
+  const child = Bun.spawn([bunPath, "run", cliPath, "refresh-projects"], {
+    cwd: versionRoot,
+    env: stringEnvironment({ ...env, TYRANT_STATE_DIR: stateDirectory, TYRANT_ROOT: versionRoot, TYRANT_INTERNAL_UPDATE: "1" }),
+    stdin: "ignore", stdout: "pipe", stderr: "pipe", windowsHide: true,
+  });
+  const [exitCode, stdout] = await Promise.all([
+    child.exited,
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ]);
+  if (exitCode !== 0) throw new Error("project_refresh_failed");
+  let parsed: unknown;
+  try { parsed = JSON.parse(stdout); } catch { throw new Error("project_refresh_result_invalid"); }
+  if (!record(parsed) || !Array.isArray(parsed.projects)) throw new Error("project_refresh_result_invalid");
+  return parsed.projects.map((item: unknown) => {
+    if (!record(item) || typeof item.project_root !== "string"
+      || !["updated", "already_current", "skipped"].includes(String(item.status))) {
+      throw new Error("project_refresh_result_invalid");
+    }
+    const reason = typeof item.reason === "string" && /^[a-z0-9_]{1,100}$/i.test(item.reason) ? item.reason : undefined;
+    return { project_root: item.project_root, status: item.status as ProjectUpdateResult["status"], ...(reason ? { reason } : {}) };
+  });
+}
+
 function safeFailure(error: unknown): string {
   if (error instanceof Error && /^[a-z0-9_]{1,100}$/i.test(error.message)) return error.message;
   return "release_update_failed";
@@ -338,63 +355,90 @@ function safeFailure(error: unknown): string {
 
 export const RELEASE_UPDATE_METADATA_URL = API_URL;
 
-async function refreshComponents(versionRoot: string, stateDirectory: string, env: Record<string, string | undefined>): Promise<Record<string, unknown>> {
+export type ReleaseSnapshotCommandResult = { status: "ready" | "unavailable"; stdout: string };
+export type ReleaseSnapshotCommandRunner = (root: string, args: string[]) => Promise<ReleaseSnapshotCommandResult>;
+
+export async function refreshPackageComponents(
+  versionRoot: string,
+  stateDirectory: string,
+  env: Record<string, string | undefined>,
+  commandRunner?: ReleaseSnapshotCommandRunner,
+): Promise<Record<string, unknown>> {
   const bunPath = env.TYRANT_BUN_PATH?.trim() || Bun.which("bun") || process.execPath;
-  const runScript = async (name: string): Promise<string> => {
-    const child = Bun.spawn([bunPath, "run", join(versionRoot, "scripts", name)], {
-      cwd: versionRoot,
-      env: stringEnvironment({ ...env, TYRANT_STATE_DIR: stateDirectory, TYRANT_ROOT: versionRoot }),
-      stdin: "ignore", stdout: "pipe", stderr: "pipe", windowsHide: true,
-    });
-    const [exitCode] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
-    return exitCode === 0 ? "ready" : "unavailable";
+  const defaultRunner: ReleaseSnapshotCommandRunner = async (root, args) => {
+    try {
+      const child = Bun.spawn(args[0] === "run" && args[1] === "build:integrations"
+      ? [bunPath, ...args] : [bunPath, "run", ...args], {
+        cwd: root,
+        env: stringEnvironment({ ...env, TYRANT_STATE_DIR: stateDirectory, TYRANT_ROOT: root }),
+        stdin: "ignore", stdout: "pipe", stderr: "pipe", windowsHide: true,
+      });
+      const [exitCode, stdout] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+      return { status: exitCode === 0 ? "ready" : "unavailable", stdout };
+    } catch { return { status: "unavailable", stdout: "" }; }
   };
-  let runtimeRefresh: string;
-  try { runtimeRefresh = await runScript("refresh-runtime-manifest.ts"); }
-  catch { runtimeRefresh = "unavailable"; }
-  let skillsRefresh: string;
-  try { skillsRefresh = await runScript("refresh-vendored-skills.ts"); }
-  catch { skillsRefresh = "unavailable"; }
-  let integrationBuild: string;
+  const run = async (root: string, args: string[]): Promise<ReleaseSnapshotCommandResult> => {
+    try { return await (commandRunner ?? defaultRunner)(root, args); }
+    catch { return { status: "unavailable", stdout: "" }; }
+  };
+
   try {
-    const build = Bun.spawn([bunPath, "run", "build:integrations"], {
-      cwd: versionRoot,
-      env: stringEnvironment({ ...env, TYRANT_STATE_DIR: stateDirectory, TYRANT_ROOT: versionRoot }),
-      stdin: "ignore", stdout: "pipe", stderr: "pipe", windowsHide: true,
+    const version = await readInstalledVersion(versionRoot);
+    const staged = await stageReleaseGeneration({
+      currentRoot: versionRoot,
+      stateDirectory,
+      version,
+      prepare: async (candidateRoot) => {
+        const runtime = await run(candidateRoot, [join(candidateRoot, "scripts", "refresh-runtime-manifest.ts")]);
+        const skills = await run(candidateRoot, [join(candidateRoot, "scripts", "refresh-vendored-skills.ts")]);
+        const integration = await run(candidateRoot, ["run", "build:integrations"]);
+        const verification = await run(candidateRoot, [join(candidateRoot, "scripts", "verify-release-inputs.ts")]);
+        const coreReady = runtime.status === "ready" && skills.status === "ready"
+          && integration.status === "ready" && verification.status === "ready";
+        if (!coreReady) return {
+          activate: false,
+          value: {
+            status: "ready_with_gaps", error: "component_snapshot_validation_failed",
+            runtime_refresh: runtime.status, skills_refresh: skills.status,
+            integration_build: integration.status, snapshot_verification: verification.status,
+          },
+        };
+
+        const bootstrap = await run(candidateRoot, [join(candidateRoot, "src", "cli.ts"), "bootstrap"]);
+        let bootstrapResult: Record<string, unknown>;
+        try {
+          const parsed: unknown = JSON.parse(bootstrap.stdout);
+          bootstrapResult = record(parsed) ? parsed : { status: "unavailable", error: "component_bootstrap_invalid" };
+        } catch { bootstrapResult = { status: "unavailable", error: "component_bootstrap_invalid" }; }
+        const ready = bootstrap.status === "ready" && bootstrapResult.status === "ready";
+        return {
+          activate: true,
+          value: {
+            ...bootstrapResult,
+            status: ready ? "ready" : "ready_with_gaps",
+            ...(bootstrap.status !== "ready" ? { error: "component_bootstrap_failed" } : {}),
+            runtime_refresh: runtime.status, skills_refresh: skills.status,
+            integration_build: integration.status, snapshot_verification: verification.status,
+          },
+        };
+      },
     });
-    const [exitCode] = await Promise.all([build.exited, new Response(build.stdout).text(), new Response(build.stderr).text()]);
-    integrationBuild = exitCode === 0 ? "ready" : "unavailable";
-  } catch { integrationBuild = "unavailable"; }
-  const child = Bun.spawn([bunPath, "run", join(versionRoot, "src", "cli.ts"), "bootstrap"], {
-    cwd: versionRoot,
-    env: stringEnvironment({ ...env, TYRANT_STATE_DIR: stateDirectory, TYRANT_ROOT: versionRoot }),
-    stdin: "ignore", stdout: "pipe", stderr: "pipe", windowsHide: true,
-  });
-  const [exitCode, stdout] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
-  if (exitCode !== 0) return {
-    status: "ready_with_gaps", error: "component_bootstrap_failed",
-    runtime_refresh: runtimeRefresh, skills_refresh: skillsRefresh, integration_build: integrationBuild,
-  };
-  let bootstrap: Record<string, unknown>;
-  try {
-    const parsed: unknown = JSON.parse(stdout);
-    bootstrap = record(parsed) ? parsed : { status: "unavailable", error: "component_bootstrap_invalid" };
-  } catch { bootstrap = { status: "unavailable", error: "component_bootstrap_invalid" }; }
-  const ready = bootstrap.status === "ready" && runtimeRefresh === "ready" && skillsRefresh === "ready" && integrationBuild === "ready";
-  return {
-    ...bootstrap,
-    status: ready ? "ready" : "ready_with_gaps",
-    runtime_refresh: runtimeRefresh,
-    skills_refresh: skillsRefresh,
-    integration_build: integrationBuild,
-  };
+    return { ...staged.value as Record<string, unknown>, ...(staged.activeRoot ? { active_root: staged.activeRoot } : {}) };
+  } catch (error) {
+    const message = error instanceof Error && /^[a-z0-9_]{1,100}$/i.test(error.message) ? error.message : "component_snapshot_refresh_failed";
+    return {
+      status: "ready_with_gaps", error: message,
+      runtime_refresh: "unavailable", skills_refresh: "unavailable", integration_build: "unavailable",
+      snapshot_verification: "unavailable",
+    };
+  }
 }
 
-export async function updateTyrant(options: ReleaseUpdateOptions = {}): Promise<UpdateResult> {
+async function updateTyrantUnlocked(options: ReleaseUpdateOptions, lockedStateDirectory: string): Promise<UpdateResult> {
   const platform = options.platform ?? process.platform;
   if (platform !== "win32" && platform !== "linux") throw new Error("release_update_platform_unsupported");
   const env = options.env ?? process.env;
-  const stateDirectory = resolve(options.stateDirectory ?? getTyrantUserDirectory(env, platform));
+  const stateDirectory = lockedStateDirectory;
   const currentVersion = options.currentVersion ?? await readInstalledVersion(resolve(options.currentRoot ?? packageRoot()));
   if (!validVersion(currentVersion)) throw new Error("installed_package_invalid");
   const fetcher = options.fetch ?? fetch;
@@ -405,46 +449,62 @@ export async function updateTyrant(options: ReleaseUpdateOptions = {}): Promise<
   let metadata: unknown;
   try { metadata = await metadataResponse.json(); } catch { throw new Error("release_metadata_invalid"); }
   const asset = selectReleaseAsset(metadata, platform);
-  if (compareVersions(asset.version, currentVersion) <= 0) {
-    let components: Record<string, unknown>;
-    try { components = await (options.refreshComponents ?? refreshComponents)(resolve(options.currentRoot ?? packageRoot()), stateDirectory, env); }
-    catch { components = { status: "unavailable", error: "component_bootstrap_failed" }; }
-    return { status: "up_to_date", previous_version: currentVersion, version: currentVersion, components };
+  const hasNewRelease = compareVersions(asset.version, currentVersion) > 0;
+  const priorRoot = resolve(options.currentRoot ?? packageRoot());
+  let versionRoot = priorRoot;
+  let manuallyActivated = false;
+  if (hasNewRelease) {
+    let archiveResponse: Response;
+    try { archiveResponse = await fetcher(asset.url, { headers: { "User-Agent": "Tyrant-Engine" }, signal: AbortSignal.timeout(120_000) }); }
+    catch { throw new Error("release_download_failed"); }
+    if (!archiveResponse.ok) throw new Error("release_download_failed");
+    const advertisedLength = Number(archiveResponse.headers.get("content-length") ?? 0);
+    if (advertisedLength > MAX_RELEASE_BYTES) throw new Error("release_asset_too_large");
+    let bytes: Uint8Array;
+    try { bytes = new Uint8Array(await archiveResponse.arrayBuffer()); }
+    catch { throw new Error("release_download_failed"); }
+    if (bytes.byteLength > MAX_RELEASE_BYTES) throw new Error("release_asset_too_large");
+    if (!verifyReleaseDigest(bytes, `sha256:${asset.sha256}`)) throw new Error("release_digest_mismatch");
+    versionRoot = await (options.installArchive ?? ((selected, archive, state) => installArchive(selected, archive, state, env)))(asset, bytes, stateDirectory);
+    if (options.activateVersion) {
+      await options.activateVersion(asset.version, versionRoot, stateDirectory);
+      manuallyActivated = true;
+    }
   }
 
-  let archiveResponse: Response;
-  try { archiveResponse = await fetcher(asset.url, { headers: { "User-Agent": "Tyrant-Engine" }, signal: AbortSignal.timeout(120_000) }); }
-  catch { throw new Error("release_download_failed"); }
-  if (!archiveResponse.ok) throw new Error("release_download_failed");
-  const advertisedLength = Number(archiveResponse.headers.get("content-length") ?? 0);
-  if (advertisedLength > MAX_RELEASE_BYTES) throw new Error("release_asset_too_large");
-  let bytes: Uint8Array;
-  try { bytes = new Uint8Array(await archiveResponse.arrayBuffer()); }
-  catch { throw new Error("release_download_failed"); }
-  if (bytes.byteLength > MAX_RELEASE_BYTES) throw new Error("release_asset_too_large");
-  if (!verifyReleaseDigest(bytes, `sha256:${asset.sha256}`)) throw new Error("release_digest_mismatch");
-  const versionRoot = await (options.installArchive ?? ((selected, archive, state) => installArchive(selected, archive, state, env)))(asset, bytes, stateDirectory);
-  await (options.activateVersion ?? ((version, root, state) => activateVersion(root, state)))(asset.version, versionRoot, stateDirectory);
-
   let components: Record<string, unknown>;
-  try { components = await (options.refreshComponents ?? refreshComponents)(versionRoot, stateDirectory, env); }
+  try { components = await (options.refreshComponents ?? refreshPackageComponents)(versionRoot, stateDirectory, env); }
   catch { components = { status: "unavailable", error: "component_bootstrap_failed" }; }
+  const stagedRootActivated = typeof components.active_root === "string";
+  if (stagedRootActivated) versionRoot = resolve(components.active_root as string);
+  else if (hasNewRelease && !manuallyActivated) versionRoot = priorRoot;
+  const { active_root: _activeRoot, ...componentResult } = components;
+  components = componentResult;
 
   let dshPlugin: DshPluginResult;
   try { dshPlugin = await (options.refreshDsh ?? ((root, currentEnv) => refreshDsh(root, stateDirectory, currentEnv)))(versionRoot, env); }
   catch { dshPlugin = { status: "not_detected", profile: env.TYRANT_DSH_PROFILE?.trim() || "desktop" }; }
   let projects: ProjectUpdateResult[] | undefined;
-  try { projects = await (options.refreshProjects ?? ((root, directory) => refreshRegisteredProjects(root, directory, env)))(versionRoot, stateDirectory); }
+  try { projects = await (options.refreshProjects ?? ((root, directory) => refreshProjectsInFreshProcess(root, directory, env)))(versionRoot, stateDirectory); }
   catch { projects = [{ project_root: "", status: "skipped", reason: "project_refresh_failed" }]; }
   const dshGap = dshPlugin.status === "not_detected";
   const projectGap = projects?.some((project) => project.status === "skipped") ?? false;
   const componentGap = components.status !== "ready";
+  const hasGaps = dshGap || projectGap || componentGap;
   return {
-    status: dshGap || projectGap || componentGap ? "updated_with_gaps" : "updated",
+    status: hasGaps ? "updated_with_gaps" : hasNewRelease ? "updated" : "up_to_date",
     previous_version: currentVersion,
-    version: asset.version,
+    version: hasNewRelease && (manuallyActivated || stagedRootActivated) ? asset.version : currentVersion,
     components,
     dsh_plugin: dshPlugin,
     ...(projects ? { projects } : {}),
   };
+}
+
+export async function updateTyrant(options: ReleaseUpdateOptions = {}): Promise<UpdateResult> {
+  const platform = options.platform ?? process.platform;
+  if (platform !== "win32" && platform !== "linux") throw new Error("release_update_platform_unsupported");
+  const env = options.env ?? process.env;
+  const stateDirectory = resolve(options.stateDirectory ?? getTyrantUserDirectory(env, platform));
+  return await runWithReleaseUpdateLock(stateDirectory, () => updateTyrantUnlocked(options, stateDirectory));
 }

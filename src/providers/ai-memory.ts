@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
-import { redactSensitiveText } from "../state/redaction";
+import { redactSensitiveText, sanitizeStructuredValue } from "../state/redaction";
 import { configuredTokenPath, ensureAiMemoryProfile, inspectAiMemoryEndpointOwner, aiMemoryProfileIdentityMarker, readAiMemoryProfileConfig, readTokenFileSafe } from "../setup/ai-memory-runtime";
 import { readConfiguredProjectScope, resolveProjectProfileSync, type ProfileStoreOptions, type VaultProfile } from "../setup/profiles";
 import { AI_MEMORY_UPSTREAM_TOOLS } from "./ai-memory-tool-contract";
@@ -30,7 +30,7 @@ export type AiMemoryProviderDependencies = {
   ensureProfile?: typeof ensureAiMemoryProfile;
 };
 
-type MemoryContextInput = { taskId?: string; summary: string; resume: boolean; sessionId?: string };
+type MemoryContextInput = { taskId?: string; summary: string; resume: boolean; sessionId?: string; signal?: AbortSignal; claimHandoff?: boolean };
 export type MemoryContextResult = {
   status: "ready" | "incomplete" | "unavailable";
   context: string;
@@ -251,34 +251,11 @@ function bounded(value: unknown, max: number): string {
 }
 
 function sanitizeProxyValue(value: unknown, budget: { remaining: number }): unknown {
-  if (typeof value === "string") {
-    const max = Math.max(0, budget.remaining);
-    const safe = bounded(value, max);
-    budget.remaining = Math.max(0, budget.remaining - safe.length);
-    return safe;
-  }
-  if (Array.isArray(value)) {
-    const items: unknown[] = [];
-    for (const item of value) {
-      if (budget.remaining <= 0) break;
-      budget.remaining -= 1;
-      items.push(sanitizeProxyValue(item, budget));
-    }
-    return items.length < value.length ? [...items, { tyrant_truncated: true }] : items;
-  }
-  if (typeof value === "object" && value !== null) {
-    const safe: Record<string, unknown> = {};
-    for (const [key, item] of Object.entries(value)) {
-      if (budget.remaining <= 0) {
-        safe.tyrant_truncated = true;
-        break;
-      }
-      budget.remaining = Math.max(0, budget.remaining - key.length - 1);
-      safe[key] = sanitizeProxyValue(item, budget);
-    }
-    return safe;
-  }
-  return value;
+  const bounded = sanitizeStructuredValue(value, { maxChars: budget.remaining });
+  let used: number;
+  try { used = JSON.stringify(bounded).length; } catch { used = budget.remaining; }
+  budget.remaining = Math.max(0, budget.remaining - used);
+  return bounded;
 }
 
 function schemaPropertyNames(schema: Record<string, unknown>): Set<string> {
@@ -404,28 +381,35 @@ export class AiMemoryProvider {
     }
   }
 
-  private async verifyProfileOnClient(client: Client, config: AiMemoryConfig): Promise<void> {
+  private async verifyProfileOnClient(client: Client, config: AiMemoryConfig, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) throw new MemoryCallError("deadline_exceeded");
     const profile = config.profile;
     if (!profile) return;
     const ownerConfig = readAiMemoryProfileConfig(profile);
-    const owner = await (this.dependencies.inspectEndpointOwner ?? inspectAiMemoryEndpointOwner)(ownerConfig);
+    const owner = await (this.dependencies.inspectEndpointOwner ?? inspectAiMemoryEndpointOwner)(ownerConfig, undefined, signal);
+    if (signal?.aborted) throw new MemoryCallError("deadline_exceeded");
     if (owner !== "owned") throw new MemoryCallError(owner === "foreign" ? "ai_memory_endpoint_owner_mismatch" : "ai_memory_endpoint_unavailable");
     const marker = aiMemoryProfileIdentityMarker(profile);
     const result = await client.callTool({
       name: "memory_read_page",
       arguments: { path: marker.path, scope: "global", max_chars: 2_000 },
-    }, { timeout: config.timeoutMs });
+    }, { timeout: config.timeoutMs, ...(signal ? { signal } : {}) });
     const payload = decodeResult(result);
     if (result.isError || stringValue(payload.body) !== marker.body) throw new MemoryCallError("ai_memory_identity_mismatch", undefined, "memory_read_page");
   }
 
-  private async ensureProfileRuntime(profile: VaultProfile): Promise<void> {
+  private async ensureProfileRuntime(profile: VaultProfile, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) throw new MemoryCallError("deadline_exceeded");
     try {
       await (this.dependencies.ensureProfile ?? ensureAiMemoryProfile)(profile, {
         stateDirectory: this.stateDirectory,
         initialize: true,
+        signal,
       });
+      if (signal?.aborted) throw new MemoryCallError("deadline_exceeded");
     } catch (error) {
+      if (signal?.aborted) throw new MemoryCallError("deadline_exceeded");
+      if (error instanceof MemoryCallError) throw error;
       const rawCode = error instanceof Error ? error.message : "";
       const safeCode = /^(?:ai_memory|token_file|auth_token_path|profile)_[a-z0-9_]{1,80}$/.test(rawCode)
         ? normalizeErrorCode(rawCode) ?? "ai_memory_server_unavailable"
@@ -434,46 +418,51 @@ export class AiMemoryProvider {
     }
   }
 
-  private async recoverMissingBoundProfileConfig(): Promise<boolean> {
+  private async recoverMissingBoundProfileConfig(signal?: AbortSignal): Promise<boolean> {
+    if (signal?.aborted) throw new MemoryCallError("deadline_exceeded");
     if (this.config || !this.configError || !/^(?:ai_memory_config_missing|token_file_(?:missing|unreadable))$/.test(this.configError)) return false;
     const binding = resolveProjectProfileSync(this.projectRoot, { stateDirectory: this.stateDirectory });
     if (!binding) return false;
-    await this.ensureProfileRuntime(binding.profile);
+    await this.ensureProfileRuntime(binding.profile, signal);
+    if (signal?.aborted) throw new MemoryCallError("deadline_exceeded");
     this.refreshConfig();
     return Boolean(this.config);
   }
 
-  private async withClient<T>(sessionId: string | undefined, action: (client: Client, config: AiMemoryConfig) => Promise<T>, requireScope = true): Promise<T> {
+  private async withClient<T>(sessionId: string | undefined, action: (client: Client, config: AiMemoryConfig) => Promise<T>, requireScope = true, signal?: AbortSignal): Promise<T> {
+    if (signal?.aborted) throw new MemoryCallError("deadline_exceeded");
     this.refreshConfig();
-    if (!this.config) await this.recoverMissingBoundProfileConfig();
+    if (!this.config) await this.recoverMissingBoundProfileConfig(signal);
+    if (signal?.aborted) throw new MemoryCallError("deadline_exceeded");
     let config = this.config;
     if (!config) throw new MemoryCallError(this.configError ?? "invalid_config");
     if (requireScope && !config.scope) throw new MemoryCallError("scope_missing");
     if (config.profile) {
-      await this.ensureProfileRuntime(config.profile);
+      await this.ensureProfileRuntime(config.profile, signal);
       const ownerConfig = readAiMemoryProfileConfig(config.profile);
-      const owner = await (this.dependencies.inspectEndpointOwner ?? inspectAiMemoryEndpointOwner)(ownerConfig);
+      const owner = await (this.dependencies.inspectEndpointOwner ?? inspectAiMemoryEndpointOwner)(ownerConfig, undefined, signal);
+      if (signal?.aborted) throw new MemoryCallError("deadline_exceeded");
       if (owner !== "owned") throw new MemoryCallError(owner === "foreign" ? "ai_memory_endpoint_owner_mismatch" : "ai_memory_endpoint_unavailable");
     }
     const headers: Record<string, string> = {};
     if (config.authToken) headers.Authorization = `Bearer ${config.authToken}`;
     if (sessionId) headers["X-Memory-Actor-Session-Id"] = bounded(sessionId, 256);
     const transport = new StreamableHTTPClientTransport(new URL(config.url), {
-      requestInit: { headers, redirect: "error" },
+      requestInit: { headers, redirect: "error", ...(signal ? { signal } : {}) },
     });
     const client = new Client({ name: "tyrant", version: TYRANT_VERSION });
     try {
-      await client.connect(transport, { timeout: config.timeoutMs });
-      await this.verifyProfileOnClient(client, config);
+      await client.connect(transport, { timeout: config.timeoutMs, ...(signal ? { signal } : {}) });
+      await this.verifyProfileOnClient(client, config, signal);
       return await action(client, config);
     } finally {
       await client.close().catch(() => undefined);
     }
   }
 
-  private async call(client: Client, config: AiMemoryConfig, name: string, args: Record<string, unknown>): Promise<ToolPayload> {
+  private async call(client: Client, config: AiMemoryConfig, name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<ToolPayload> {
     try {
-      const result = await client.callTool({ name, arguments: { ...config.scope, ...args } }, { timeout: config.timeoutMs });
+      const result = await client.callTool({ name, arguments: { ...config.scope, ...args } }, { timeout: config.timeoutMs, ...(signal ? { signal } : {}) });
       const payload = decodeResult(result);
       if (result.isError) throw new MemoryCallError(payloadError(payload) ?? "tool_failed", payload, name);
       return payload;
@@ -505,11 +494,11 @@ export class AiMemoryProvider {
     }
   }
 
-  private async ensureProjectMarker(client: Client, config: AiMemoryConfig): Promise<string | undefined> {
+  private async ensureProjectMarker(client: Client, config: AiMemoryConfig, signal?: AbortSignal): Promise<string | undefined> {
     const body = "# Tyrant project memory\n\nThis page marks the project scope used by Tyrant. Tyrant task checkpoints remain in Tyrant state; ai-memory stores searchable historical decisions and handoffs.\n";
     let result: ToolPayload;
     try {
-      result = await this.call(client, config, "memory_write_page", { path: PROJECT_MARKER_PATH, body, create_only: true });
+      result = await this.call(client, config, "memory_write_page", { path: PROJECT_MARKER_PATH, body, create_only: true }, signal);
     } catch (error) {
       if (isPreconditionFailure(error)) return undefined;
       throw error;
@@ -521,9 +510,9 @@ export class AiMemoryProvider {
     return pageId ? `ai-memory:page:${pageId}` : undefined;
   }
 
-  private async findTaskHandoffs(client: Client, config: AiMemoryConfig, taskId: string): Promise<{ matches: ToolPayload[]; failed: boolean; failedOperation?: string }> {
+  private async findTaskHandoffs(client: Client, config: AiMemoryConfig, taskId: string, signal?: AbortSignal): Promise<{ matches: ToolPayload[]; failed: boolean; failedOperation?: string }> {
     try {
-      const result = await this.call(client, config, "memory_handoff_list", {});
+      const result = await this.call(client, config, "memory_handoff_list", {}, signal);
       const marker = `[tyrant-task:${taskId}]`;
       const matches = handoffList(result).filter((handoff) => {
         const summary = stringValue(handoff.summary) ?? stringValue(handoff.content) ?? "";
@@ -540,14 +529,18 @@ export class AiMemoryProvider {
   }
 
   async loadContext(input: MemoryContextInput): Promise<MemoryContextResult> {
+    if (input.signal?.aborted) return {
+      status: "incomplete", context: "ai-memory context could not be loaded within the preflight budget; local task state remains available.",
+      references: [], handoffStatus: input.resume ? "uncertain" : "not_checked", errorCode: "deadline_exceeded",
+    };
     this.refreshConfig();
     if (!this.config) {
       try {
-        await this.recoverMissingBoundProfileConfig();
+        await this.recoverMissingBoundProfileConfig(input.signal);
       } catch (error) {
         return {
           status: "unavailable", context: "ai-memory context is unavailable because the bound vault could not be started or initialized.",
-          references: [], handoffStatus: "not_checked", errorCode: callErrorCode(error),
+          references: [], handoffStatus: "not_checked", errorCode: input.signal?.aborted ? "deadline_exceeded" : callErrorCode(error),
         };
       }
     }
@@ -564,12 +557,13 @@ export class AiMemoryProvider {
     let errorCode: string | undefined;
     try {
       await this.withClient(input.sessionId, async (client, config) => {
-        const markerRef = await this.ensureProjectMarker(client, config);
+        if (input.signal?.aborted) throw new MemoryCallError("deadline_exceeded");
+        const markerRef = await this.ensureProjectMarker(client, config, input.signal);
         if (markerRef) references.push(markerRef);
         else references.push(`ai-memory:path:${PROJECT_MARKER_PATH}`);
 
         if (input.resume && input.taskId) {
-          const listed = await this.findTaskHandoffs(client, config, input.taskId);
+          const listed = await this.findTaskHandoffs(client, config, input.taskId, input.signal);
           if (listed.failed) {
             status = "incomplete";
             handoffStatus = "uncertain";
@@ -585,10 +579,17 @@ export class AiMemoryProvider {
               status = "incomplete";
               handoffStatus = "uncertain";
               errorCode ??= "handoff_id_missing";
+            } else if (input.claimHandoff === false) {
+              status = "incomplete";
+              handoffStatus = "uncertain";
+              errorCode ??= "handoff_claim_pending";
+              references.push("ai-memory:handoff:" + id);
+              const handoffText = extractHandoffText(handoff);
+              if (handoffText) contextParts.push("Unconfirmed prior handoff (not claimed again):\n" + handoffText);
             } else {
               let accepted: ToolPayload | undefined;
               try {
-                accepted = await this.call(client, config, "memory_handoff_accept", { handoff_id: id });
+                accepted = await this.call(client, config, "memory_handoff_accept", { handoff_id: id }, input.signal);
               } catch {
                 status = "incomplete";
                 handoffStatus = "uncertain";
@@ -596,11 +597,16 @@ export class AiMemoryProvider {
               }
               if (accepted) {
                 const acceptedStatus = stringValue(accepted.status);
-                if (acceptedStatus === "claimed" || acceptedStatus === "consumed_by_hook") {
+                if (acceptedStatus === "claimed") {
                   handoffStatus = "claimed";
                   references.push("ai-memory:handoff:" + id);
                   const handoffText = extractHandoffText(accepted) || extractHandoffText(handoff);
                   if (handoffText) contextParts.push("Matched task handoff " + id + ":\n" + handoffText);
+                } else if (acceptedStatus === "consumed_by_hook") {
+                  status = "incomplete";
+                  handoffStatus = "uncertain";
+                  errorCode ??= "handoff_claim_uncertain";
+                  references.push("ai-memory:handoff:" + id);
                 } else {
                   status = "incomplete";
                   handoffStatus = "uncertain";
@@ -608,11 +614,15 @@ export class AiMemoryProvider {
                 }
               }
             }
+          } else if (input.claimHandoff === false) {
+            status = "incomplete";
+            handoffStatus = "uncertain";
+            errorCode ??= "handoff_claim_pending";
           }
         }
 
         const queryText = bounded(input.summary, 600);
-        const query = await this.call(client, config, "memory_query", { query: queryText, limit: 5 });
+        const query = await this.call(client, config, "memory_query", { query: queryText, limit: 5 }, input.signal);
         const hits = extractContext(query);
         for (const hit of hits) {
           if (hit.ref) references.push(hit.ref);
@@ -622,10 +632,10 @@ export class AiMemoryProvider {
           status = "incomplete";
           errorCode = "query_failed";
         }
-      });
+      }, true, input.signal);
     } catch (error) {
       status = "incomplete";
-      errorCode = callErrorCode(error);
+      errorCode = input.signal?.aborted ? "deadline_exceeded" : callErrorCode(error);
     }
     const context = bounded(contextParts.join("\n\n"), MAX_CONTEXT_CHARS);
     return { status, context, references: [...new Set(references)].slice(0, 10), handoffStatus, ...(errorCode ? { errorCode } : {}) };
@@ -705,8 +715,13 @@ export class AiMemoryProvider {
 
         if (input.lifecycleState !== "handoff") return;
         if (input.priorHandoffStatus === "created" || input.priorHandoffStatus === "existing") {
-          handoffStatus = input.priorHandoffStatus;
-          handoffIdValue = input.priorHandoffId;
+          if (!input.priorHandoffId) {
+            handoffStatus = "uncertain";
+            errorCode = "handoff_id_missing";
+          } else {
+            handoffStatus = input.priorHandoffStatus;
+            handoffIdValue = input.priorHandoffId;
+          }
           return;
         }
         const listed = await this.findTaskHandoffs(client, config, input.taskId);
@@ -722,8 +737,14 @@ export class AiMemoryProvider {
           return;
         }
         if (listed.matches.length === 1) {
-          handoffStatus = "existing";
           handoffIdValue = handoffId(listed.matches[0]);
+          if (!handoffIdValue) {
+            handoffStatus = "uncertain";
+            errorCode = "handoff_id_missing";
+            failedOperation = "memory_handoff_list";
+          } else {
+            handoffStatus = "existing";
+          }
           return;
         }
         if (input.priorHandoffStatus === "uncertain") {

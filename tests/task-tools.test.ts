@@ -16,14 +16,22 @@ const projectA = join(sandbox, "project-a");
 const projectB = join(sandbox, "project-b");
 const autoSessionProject = join(sandbox, "auto-session-project");
 const autoRetryProject = join(sandbox, "auto-retry-project");
+const autoConcurrentProject = join(sandbox, "auto-concurrent-project");
+const autoFinishUncertainProject = join(sandbox, "auto-finish-uncertain-project");
+const autoBudgetProject = join(sandbox, "auto-budget-project");
 const autoHandoffProject = join(sandbox, "auto-handoff-project");
+const autoHandoffUncertainProject = join(sandbox, "auto-handoff-uncertain-project");
+const autoHandoffCrashProject = join(sandbox, "auto-handoff-crash-project");
+const autoHandoffRaceProject = join(sandbox, "auto-handoff-race-project");
+const autoHandoffPreclaimProject = join(sandbox, "auto-handoff-preclaim-project");
+const autoPrepareReplayProject = join(sandbox, "auto-prepare-replay-project");
 const autoAmbiguousProject = join(sandbox, "auto-ambiguous-project");
 const providerRecoveryProvenanceProject = join(sandbox, "provider-recovery-provenance-project");
 const legacyStateDirectory = join(sandbox, "legacy-state");
 const legacyProject = join(sandbox, "legacy-project");
 await Promise.all([
   mkdir(stateDirectory), mkdir(quotaStateDirectory), mkdir(projectA), mkdir(projectB),
-  mkdir(autoSessionProject), mkdir(autoRetryProject), mkdir(autoHandoffProject), mkdir(autoAmbiguousProject), mkdir(providerRecoveryProvenanceProject),
+  mkdir(autoSessionProject), mkdir(autoRetryProject), mkdir(autoConcurrentProject), mkdir(autoFinishUncertainProject), mkdir(autoBudgetProject), mkdir(autoHandoffProject), mkdir(autoHandoffUncertainProject), mkdir(autoHandoffCrashProject), mkdir(autoHandoffRaceProject), mkdir(autoHandoffPreclaimProject), mkdir(autoPrepareReplayProject), mkdir(autoAmbiguousProject), mkdir(providerRecoveryProvenanceProject),
   mkdir(legacyStateDirectory), mkdir(legacyProject),
 ]);
 
@@ -155,6 +163,74 @@ test("prepare combines ready ai-memory history and Graphify current-code context
     });
   } finally {
     await close();
+  }
+});
+
+test("non-code prompts skip Graphify refresh while returning the normal workflow route", async () => {
+  let graphifyCalls = 0;
+  const aiMemory = {
+    async loadContext() { return { status: "ready", context: "Relevant project history", references: [], handoffStatus: "none" }; },
+    async syncOutcome() { return { status: "synced", handoffStatus: "not_required" }; },
+  };
+  const graphify = {
+    async loadContext() {
+      graphifyCalls += 1;
+      return { status: "ready", mapStatus: "current", context: "Should not run", references: [] };
+    },
+  };
+  const { client, close } = await openClient(projectB, stateDirectory, aiMemory, graphify);
+  try {
+    const prepared = parseToolResult(await client.callTool({
+      name: "tyrant_prepare_task",
+      arguments: { schema_version: 1, task: "Explain what Tyrant can do", request_id: "non-code-preflight-001" },
+    }));
+    expect(graphifyCalls).toBe(0);
+    expect(prepared.graphify_context.status).toBe("not_required");
+    expect(prepared.route.requires_graphify).toBe(false);
+    expect(prepared.route.required_context.find((item: any) => item.provider === "graphify")).toMatchObject({
+      status: "not_required", required: false,
+    });
+    expect(prepared.blockers).toEqual([]);
+  } finally {
+    await close();
+  }
+});
+
+test("provider preflight returns within its shared budget and keeps healthy context", async () => {
+  const priorBudget = process.env.TYRANT_PREFLIGHT_BUDGET_MS;
+  process.env.TYRANT_PREFLIGHT_BUDGET_MS = "1000";
+  let graphifyAborted = false;
+  const aiMemory = {
+    async loadContext() { return { status: "ready", context: "Healthy memory context", references: [], handoffStatus: "none" }; },
+    async syncOutcome() { return { status: "synced", handoffStatus: "not_required" }; },
+  };
+  const graphify = {
+    async loadContext(input: { signal?: AbortSignal }) {
+      return await new Promise((resolve) => {
+        input.signal?.addEventListener("abort", () => {
+          graphifyAborted = true;
+          resolve({ status: "unavailable", mapStatus: "missing", context: "", references: [], errorCode: "deadline_exceeded" });
+        }, { once: true });
+      });
+    },
+  };
+  const { client, close } = await openClient(autoBudgetProject, stateDirectory, aiMemory, graphify);
+  const started = Date.now();
+  try {
+    const prepared = parseToolResult(await client.callTool({
+      name: "tyrant_prepare_task",
+      arguments: { schema_version: 1, task: "Implement an API endpoint", request_id: "provider-budget-001" },
+    }));
+    expect(Date.now() - started).toBeLessThan(1_800);
+    expect(graphifyAborted).toBe(true);
+    expect(prepared.memory_context).toMatchObject({ status: "ready", context: "Healthy memory context" });
+    expect(prepared.graphify_context).toMatchObject({ status: "unavailable", errorCode: "deadline_exceeded" });
+    expect(prepared.blockers).toEqual([]);
+    expect(prepared.route.code_change_gate.status).toBe("ready");
+  } finally {
+    await close();
+    if (priorBudget === undefined) delete process.env.TYRANT_PREFLIGHT_BUDGET_MS;
+    else process.env.TYRANT_PREFLIGHT_BUDGET_MS = priorBudget;
   }
 });
 
@@ -374,7 +450,8 @@ test("task mutations are retry-safe and the latest checkpoint survives a server 
     });
     const finishRetry = await first.client.callTool({ name: "tyrant_finish_task", arguments: finishInput });
     expect(finished.isError).toBeFalsy();
-    expect(parseToolResult(finishRetry)).toEqual(parseToolResult(finished));
+    expect(parseToolResult(finishRetry)).toMatchObject(parseToolResult(finished));
+    expect(parseToolResult(finishRetry).replay_status).toBe("completed_request_replay");
   } finally {
     await first.close();
   }
@@ -623,7 +700,7 @@ test("provider gaps do not restrict audit and code work", async () => {
   }
 });
 
-test("the mutation quota rejects new writes without partially changing task state", async () => {
+test("expired mutation replay rows are reclaimed before the quota blocks a write", async () => {
   const { client, close } = await openClient(projectA, quotaStateDirectory);
   try {
     const prepared = parseToolResult(await client.callTool({
@@ -650,19 +727,18 @@ test("the mutation quota rejects new writes without partially changing task stat
         request_id: "quota-checkpoint-001",
         phase: "quota",
         last_reliable_step: "Prepared the task",
-        next_action: "Should not persist at the quota",
+        next_action: "Reclaim expired replay rows and persist",
       },
     });
-    expect(checkpoint.isError).toBe(true);
-    const resultText = checkpoint.content.filter((item) => item.type === "text").map((item) => item.text).join("\n");
-    expect(resultText).toContain("STATE_QUOTA_REACHED");
+    expect(checkpoint.isError).toBeFalsy();
+    expect(parseToolResult(checkpoint).checkpoint.next_action).toBe("Reclaim expired replay rows and persist");
 
     const state = parseToolResult(await client.callTool({
       name: "tyrant_get_task",
       arguments: { schema_version: 1, task_id: prepared.task.id },
     }));
-    expect(state.checkpoint.phase).toBe("preflight");
-    expect(state.checkpoint.next_action).not.toBe("Should not persist at the quota");
+    expect(state.checkpoint.phase).toBe("quota");
+    expect(state.checkpoint.next_action).toBe("Reclaim expired replay rows and persist");
   } finally {
     await close();
   }
@@ -1008,11 +1084,12 @@ test("prepare loads AI-Memory, stores only references, and reports Graphify gaps
     expect(calls.find((call) => call.kind === "sync")?.input).toMatchObject({ taskId: prepared.task.id, lifecycleState: "handoff" });
     expect(finished.ai_memory_sync).toMatchObject({ status: "synced", handoffId: "handoff-1" });
     expect(finished.task.ai_memory).toMatchObject({ sync_status: "synced", handoff_status: "created", handoff_id: "handoff-1" });
-    await client.callTool({
+    const retriedFinish = parseToolResult(await client.callTool({
       name: "tyrant_finish_task",
       arguments: { schema_version: 1, task_id: prepared.task.id, request_id: "memory-finish-001", status: "handoff", summary: "Pause with a clear next step", next_action: "Continue after Graphify is ready", session_id: "session-memory-1" },
-    });
-    expect(calls.filter((call) => call.kind === "sync")[1]?.input).toMatchObject({ priorHandoffStatus: "created", priorHandoffId: "handoff-1" });
+    }));
+    expect(retriedFinish.replay_status).toBe("completed_request_replay");
+    expect(calls.filter((call) => call.kind === "sync")).toHaveLength(1);
   } finally {
     await close();
   }
@@ -1047,6 +1124,12 @@ test("explicit memory retry updates continuity without replaying a task transiti
     }));
     expect(retried.task.lifecycle_state).toBe("handoff");
     expect(retried.task.ai_memory).toMatchObject({ sync_status: "synced", handoff_status: "existing", handoff_id: "handoff-existing" });
+    expect(syncCalls).toBe(2);
+    const duplicateRetry = parseToolResult(await client.callTool({
+      name: "tyrant_sync_memory",
+      arguments: { schema_version: 1, task_id: prepared.task.id, request_id: "memory-retry-001" },
+    }));
+    expect(duplicateRetry.replay_status).toBe("completed_request_replay");
     expect(syncCalls).toBe(2);
     const reread = parseToolResult(await client.callTool({ name: "tyrant_get_task", arguments: { schema_version: 1, task_id: prepared.task.id } }));
     expect(reread.events.filter((event: any) => event.event_type === "task_state_changed")).toHaveLength(0);
@@ -1115,7 +1198,7 @@ test("failed ai-memory RPC operation is durable in task state and the event log"
 });
 
 test("automatic preparation reuses the active task for one host session before loading providers", async () => {
-  const memoryCalls: Array<{ taskId?: string; summary: string; resume: boolean; sessionId?: string }> = [];
+  const memoryCalls: Array<{ taskId?: string; summary: string; resume: boolean; sessionId?: string; signal?: AbortSignal }> = [];
   const aiMemory = {
     async loadContext(input: { taskId?: string; summary: string; resume: boolean; sessionId?: string }) {
       memoryCalls.push(input);
@@ -1144,7 +1227,7 @@ test("automatic preparation reuses the active task for one host session before l
     }));
 
     expect(second.task.id).toBe(first.task.id);
-    expect(memoryCalls).toEqual([
+    expect(memoryCalls.map(({ signal: _signal, ...call }) => call)).toEqual([
       { taskId: undefined, summary: "Build a list endpoint", resume: false, sessionId: "session-auto-001" },
       { taskId: first.task.id, summary: "Add pagination to the list endpoint", resume: true, sessionId: "session-auto-001" },
     ]);
@@ -1186,9 +1269,152 @@ test("an exact automatic first-prompt retry does not conflict after its task was
     const retry = parseToolResult(retriedCall);
     expect(retry.task.id).toBe(first.task.id);
     expect(retry.events.filter((event: any) => event.event_type === "task_created")).toHaveLength(1);
-    expect(memoryLoadCount).toBe(2);
+    expect(memoryLoadCount).toBe(1);
+    expect(retry.context_refresh).toBe("skipped_idempotent_replay");
+    const conflict = await client.callTool({
+      name: "tyrant_prepare_task", arguments: { ...request, task: "Change the task behind the same request ID" },
+    });
+    expect(conflict.isError).toBe(true);
+    expect(JSON.parse(conflict.content.find((item) => item.type === "text")?.text ?? "{}").error.code).toBe("REQUEST_CONFLICT");
+    expect(memoryLoadCount).toBe(1);
   } finally {
     await close();
+  }
+});
+
+test("concurrent identical prepare calls share one provider operation", async () => {
+  let memoryLoadCount = 0;
+  let release: (() => void) | undefined;
+  let entered: (() => void) | undefined;
+  const active = new Promise<void>((resolve) => { entered = resolve; });
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const aiMemory = {
+    async loadContext() {
+      memoryLoadCount += 1;
+      entered?.();
+      await gate;
+      return { status: "ready", context: "Prior project decisions", references: [], handoffStatus: "none" };
+    },
+    async syncOutcome() { return { status: "synced", handoffStatus: "not_required" }; },
+  };
+  const graphify = {
+    async loadContext() { return { status: "ready", mapStatus: "current", context: "Current code map", references: [] }; },
+  };
+  const { client, close } = await openClient(autoConcurrentProject, stateDirectory, aiMemory, graphify);
+  const request = {
+    schema_version: 1, task: "Create a dashboard API", request_id: "concurrent-prepare-001",
+    host_id: "codex", session_id: "session-concurrent-001", resume_session: true,
+  };
+  try {
+    const firstPromise = client.callTool({ name: "tyrant_prepare_task", arguments: request });
+    await active;
+    const secondPromise = client.callTool({ name: "tyrant_prepare_task", arguments: request });
+    expect(memoryLoadCount).toBe(1);
+    release?.();
+    const [first, second] = await Promise.all([firstPromise, secondPromise]);
+    expect(first.isError).toBeFalsy();
+    expect(second.isError).toBeFalsy();
+    expect(parseToolResult(first).task.id).toBe(parseToolResult(second).task.id);
+    expect(memoryLoadCount).toBe(1);
+  } finally {
+    release?.();
+    await close();
+  }
+});
+
+test("a prepared request reservation survives restart and prevents blind provider replay", async () => {
+  const request = {
+    schema_version: 1, task: "Create a retry-safe endpoint", request_id: "uncertain-prepare-001",
+    host_id: "codex", session_id: "session-uncertain-001", resume_session: true,
+  };
+  const reservation = new TyrantStore({ projectRoot: autoConcurrentProject, stateDirectory });
+  try { reservation.reservePreparedRequest(request.request_id, request); } finally { reservation.close(); }
+
+  let memoryLoadCount = 0;
+  const aiMemory = {
+    async loadContext() {
+      memoryLoadCount += 1;
+      return { status: "ready", context: "Prior project decisions", references: [], handoffStatus: "none" };
+    },
+    async syncOutcome() { return { status: "synced", handoffStatus: "not_required" }; },
+  };
+  const { client, close } = await openClient(autoConcurrentProject, stateDirectory, aiMemory);
+  try {
+    const response = await client.callTool({ name: "tyrant_prepare_task", arguments: request });
+    expect(response.isError).toBe(true);
+    expect(JSON.parse(response.content.find((item) => item.type === "text")?.text ?? "{}").error.code).toBe("OPERATION_PENDING");
+    expect(memoryLoadCount).toBe(0);
+  } finally {
+    await close();
+  }
+});
+
+test("a committed prepare replay after restart does not repeat provider work when the response was lost", async () => {
+  let memoryLoads = 0;
+  const aiMemory = {
+    async loadContext() { memoryLoads += 1; return { status: "ready", context: "Historical context", references: [], handoffStatus: "none" }; },
+    async syncOutcome() { return { status: "synced", handoffStatus: "not_required" }; },
+  };
+  const graphify = { async loadContext() { return { status: "ready", mapStatus: "current", context: "Current code context", references: [] }; } };
+  const request = {
+    schema_version: 1, task: "Prepare a request whose response may be lost", request_id: "committed-prepare-replay",
+    host_id: "codex", session_id: "committed-prepare-session", resume_session: true,
+  };
+  const firstProcess = await openClient(autoPrepareReplayProject, stateDirectory, aiMemory, graphify);
+  let taskId = "";
+  try {
+    const committed = parseToolResult(await firstProcess.client.callTool({ name: "tyrant_prepare_task", arguments: request }));
+    taskId = committed.task.id;
+  } finally { await firstProcess.close(); }
+
+  const restarted = await openClient(autoPrepareReplayProject, stateDirectory, aiMemory, graphify);
+  try {
+    const replay = parseToolResult(await restarted.client.callTool({ name: "tyrant_prepare_task", arguments: request }));
+    expect(replay.task.id).toBe(taskId);
+    expect(replay.replay_status).toBe("completed_request_replay");
+    expect(replay.context_refresh).toBe("skipped_idempotent_replay");
+    expect(memoryLoads).toBe(1);
+  } finally { await restarted.close(); }
+});
+
+test("a finished operation replay returns persisted provider state without repeating sync after restart", async () => {
+  const initial = await openClient(autoFinishUncertainProject, stateDirectory);
+  let taskId = "";
+  try {
+    taskId = parseToolResult(await initial.client.callTool({
+      name: "tyrant_prepare_task",
+      arguments: { schema_version: 1, task: "Prepare an operation for a restart", request_id: "finish-restart-prepare" },
+    })).task.id;
+  } finally {
+    await initial.close();
+  }
+  const finishInput = {
+    schema_version: 1 as const, task_id: taskId, request_id: "finish-restart-request", status: "handoff" as const,
+    summary: "Persist provider outcome before restart", next_action: "Continue after inspection",
+  };
+  const store = new TyrantStore({ projectRoot: autoFinishUncertainProject, stateDirectory });
+  try {
+    store.finish(finishInput);
+    store.recordMemorySync({ task_id: taskId, status: "synced", handoff_status: "created", handoff_id: "handoff-after-restart" });
+  } finally {
+    store.close();
+  }
+
+  let syncCalls = 0;
+  const aiMemory = {
+    async loadContext() { return { status: "ready", context: "", references: [], handoffStatus: "none" }; },
+    async syncOutcome() {
+      syncCalls += 1;
+      return { status: "synced", handoffStatus: "created", handoffId: "duplicate-must-not-be-created" };
+    },
+  };
+  const restarted = await openClient(autoFinishUncertainProject, stateDirectory, aiMemory);
+  try {
+    const replay = parseToolResult(await restarted.client.callTool({ name: "tyrant_finish_task", arguments: finishInput }));
+    expect(replay).toMatchObject({ replay_status: "completed_request_replay", ai_memory_sync: { status: "synced", handoffId: "handoff-after-restart" } });
+    expect(syncCalls).toBe(0);
+  } finally {
+    await restarted.close();
   }
 });
 
@@ -1254,9 +1480,389 @@ test("automatic preparation carries one claimed handoff and its local checkpoint
       },
     });
     expect(source.events.some((event: any) => event.event_type === "memory_handoff_claimed" && event.evidence_refs.includes(`tyrant-task:${second.task.id}`))).toBe(true);
+    expect(source.events.some((event: any) => event.event_type === "memory_handoff_claim_started")).toBe(true);
   } finally {
     await close();
   }
+});
+
+test("uncertain handoff claims keep local provenance and are not attempted twice", async () => {
+  const claimAttempts: Array<boolean | undefined> = [];
+  const aiMemory = {
+    async loadContext(input: { taskId?: string; resume: boolean; claimHandoff?: boolean }) {
+      if (!input.resume) return { status: "ready", context: "Project history", references: [], handoffStatus: "none" };
+      claimAttempts.push(input.claimHandoff);
+      return input.claimHandoff
+        ? { status: "incomplete", context: "", references: [], handoffStatus: "uncertain", errorCode: "handoff_claim_uncertain" }
+        : { status: "incomplete", context: "Unconfirmed local handoff", references: [], handoffStatus: "uncertain", errorCode: "handoff_claim_pending" };
+    },
+    async syncOutcome() { return { status: "synced", handoffStatus: "created", handoffId: "handoff-uncertain" }; },
+  };
+  const graphify = {
+    async loadContext() { return { status: "ready", mapStatus: "current", context: "Current code map", references: [] }; },
+  };
+  let firstReceiver: Record<string, any>;
+  const initial = await openClient(autoHandoffUncertainProject, stateDirectory, aiMemory, graphify);
+  try {
+    const source = parseToolResult(await initial.client.callTool({
+      name: "tyrant_prepare_task",
+      arguments: { schema_version: 1, task: "Implement a migration", request_id: "uncertain-handoff-source", host_id: "codex", session_id: "handoff-source-session", resume_session: true },
+    }));
+    await initial.client.callTool({
+      name: "tyrant_checkpoint",
+      arguments: { schema_version: 1, task_id: source.task.id, request_id: "uncertain-handoff-checkpoint", phase: "implementation", last_reliable_step: "Migration drafted", next_action: "Validate migration" },
+    });
+    await initial.client.callTool({
+      name: "tyrant_finish_task",
+      arguments: { schema_version: 1, task_id: source.task.id, request_id: "uncertain-handoff-finish", status: "handoff", summary: "Pause migration", next_action: "Continue validation", host_id: "codex", session_id: "handoff-source-session" },
+    });
+    firstReceiver = parseToolResult(await initial.client.callTool({
+      name: "tyrant_prepare_task",
+      arguments: { schema_version: 1, task: "Continue migration", request_id: "uncertain-handoff-receiver-1", host_id: "codex", session_id: "handoff-receiver-one", resume_session: true },
+    }));
+  } finally {
+    await initial.close();
+  }
+
+  // Reopen the MCP server against the same durable state, as after a host restart.
+  const restarted = await openClient(autoHandoffUncertainProject, stateDirectory, aiMemory, graphify);
+  try {
+    const secondReceiver = parseToolResult(await restarted.client.callTool({
+      name: "tyrant_prepare_task",
+      arguments: { schema_version: 1, task: "Continue migration again", request_id: "uncertain-handoff-receiver-2", host_id: "codex", session_id: "handoff-receiver-two", resume_session: true },
+    }));
+
+    expect(claimAttempts).toEqual([true, false]);
+    expect(firstReceiver.resume_context).toMatchObject({ claim_status: "uncertain", provenance: "local_checkpoint" });
+    expect(secondReceiver.resume_context).toMatchObject({ claim_status: "uncertain", provenance: "local_checkpoint" });
+    expect(firstReceiver.blockers).toEqual([]);
+  } finally {
+    await restarted.close();
+  }
+});
+
+test("provider-verified unconsumed handoff resolution permits exactly one new claim intent", async () => {
+  const project = join(sandbox, "handoff-manual-unclaimed-project");
+  await mkdir(project);
+  const handoffId = "manual-unclaimed-handoff";
+  const claimAttempts: boolean[] = [];
+  const aiMemory = {
+    async loadContext(input: { resume: boolean; claimHandoff?: boolean }) {
+      if (!input.resume) return { status: "ready", context: "Project history", references: [], handoffStatus: "none" };
+      claimAttempts.push(input.claimHandoff === true);
+      return input.claimHandoff
+        ? claimAttempts.filter(Boolean).length === 1
+          ? { status: "incomplete", context: "Provider response lost its receiver", references: [], handoffStatus: "uncertain", errorCode: "handoff_claim_uncertain" }
+          : { status: "ready", context: "Provider confirmed the retry claim", references: [`ai-memory:handoff:${handoffId}`], handoffStatus: "claimed" }
+        : { status: "incomplete", context: "Local checkpoint only", references: [], handoffStatus: "uncertain", errorCode: "handoff_claim_pending" };
+    },
+    async syncOutcome() { return { status: "synced", handoffStatus: "created", handoffId }; },
+  };
+  const { client, close } = await openClient(project, stateDirectory, aiMemory);
+  try {
+    const source = parseToolResult(await client.callTool({
+      name: "tyrant_prepare_task",
+      arguments: { schema_version: 1, task: "Prepare handoff recovery", request_id: "manual-unclaimed-source", host_id: "codex", session_id: "manual-unclaimed-source-session", resume_session: true },
+    }));
+    await client.callTool({
+      name: "tyrant_finish_task",
+      arguments: { schema_version: 1, task_id: source.task.id, request_id: "manual-unclaimed-finish", status: "handoff", summary: "Pause before verification", next_action: "Resume after provider check", host_id: "codex", session_id: "manual-unclaimed-source-session" },
+    });
+    const uncertainReceiver = parseToolResult(await client.callTool({
+      name: "tyrant_prepare_task",
+      arguments: { schema_version: 1, task: "Resume and verify handoff", request_id: "manual-unclaimed-receiver-one", host_id: "codex", session_id: "manual-unclaimed-receiver-one-session", resume_session: true },
+    }));
+    expect(uncertainReceiver.resume_context).toMatchObject({ claim_status: "uncertain", provenance: "local_checkpoint" });
+
+    const resolution = parseToolResult(await client.callTool({
+      name: "tyrant_resolve_memory_handoff",
+      arguments: {
+        schema_version: 1, source_task_id: source.task.id, handoff_id: handoffId,
+        request_id: "manual-unclaimed-resolution", resolution: "claim_not_consumed",
+        summary: "Checked the provider; the handoff is still open.", evidence_ref: "ai-memory:provider-check:open-handoff",
+      },
+    }));
+    expect(resolution.event.event_type).toBe("memory_handoff_claim_unclaimed");
+
+    const retried = parseToolResult(await client.callTool({
+      name: "tyrant_prepare_task",
+      arguments: { schema_version: 1, task: "Resume after verified open handoff", request_id: "manual-unclaimed-receiver-two", host_id: "codex", session_id: "manual-unclaimed-receiver-two-session", resume_session: true },
+    }));
+    const persistedSource = parseToolResult(await client.callTool({
+      name: "tyrant_get_task", arguments: { schema_version: 1, task_id: source.task.id },
+    }));
+    expect(claimAttempts).toEqual([true, true]);
+    expect(retried.resume_context).toMatchObject({ claim_status: "claimed", provenance: "ai-memory" });
+    expect(persistedSource.events.filter((event: any) => event.event_type === "memory_handoff_claimed")).toHaveLength(1);
+    expect(persistedSource.events.find((event: any) => event.event_type === "memory_handoff_claim_unclaimed").evidence_refs)
+      .toContain("ai-memory:provider-check:open-handoff");
+  } finally { await close(); }
+});
+
+test("provider-verified consumed handoff resolution records its receiver and prevents another claim", async () => {
+  const project = join(sandbox, "handoff-manual-claimed-project");
+  await mkdir(project);
+  const handoffId = "manual-claimed-handoff";
+  let claimCalls = 0;
+  const aiMemory = {
+    async loadContext(input: { resume: boolean; claimHandoff?: boolean }) {
+      if (!input.resume) return { status: "ready", context: "Project history", references: [], handoffStatus: "none" };
+      if (input.claimHandoff) claimCalls += 1;
+      return { status: "incomplete", context: "Claim outcome unavailable", references: [], handoffStatus: "uncertain", errorCode: "handoff_claim_uncertain" };
+    },
+    async syncOutcome() { return { status: "synced", handoffStatus: "created", handoffId }; },
+  };
+  const { client, close } = await openClient(project, stateDirectory, aiMemory);
+  try {
+    const source = parseToolResult(await client.callTool({
+      name: "tyrant_prepare_task",
+      arguments: { schema_version: 1, task: "Prepare handoff ownership check", request_id: "manual-claimed-source", host_id: "codex", session_id: "manual-claimed-source-session", resume_session: true },
+    }));
+    await client.callTool({
+      name: "tyrant_finish_task",
+      arguments: { schema_version: 1, task_id: source.task.id, request_id: "manual-claimed-finish", status: "handoff", summary: "Pause for external claim", next_action: "Resume after verification", host_id: "codex", session_id: "manual-claimed-source-session" },
+    });
+    const receiver = parseToolResult(await client.callTool({
+      name: "tyrant_prepare_task",
+      arguments: { schema_version: 1, task: "Resume with uncertain claim", request_id: "manual-claimed-receiver", host_id: "codex", session_id: "manual-claimed-receiver-session", resume_session: true },
+    }));
+    const resolution = parseToolResult(await client.callTool({
+      name: "tyrant_resolve_memory_handoff",
+      arguments: {
+        schema_version: 1, source_task_id: source.task.id, handoff_id: handoffId,
+        request_id: "manual-claimed-resolution", resolution: "claim_confirmed", receiver_task_id: receiver.task.id,
+        summary: "Provider shows this receiver owns the consumed handoff.", evidence_ref: "ai-memory:provider-check:receiver-confirmed",
+      },
+    }));
+    const persistedSource = parseToolResult(await client.callTool({
+      name: "tyrant_get_task", arguments: { schema_version: 1, task_id: source.task.id },
+    }));
+    expect(resolution.event.event_type).toBe("memory_handoff_claimed");
+    expect(resolution.event.evidence_refs).toContain(`tyrant-task:${receiver.task.id}`);
+    expect(resolution.event.evidence_refs).toContain("ai-memory:provider-check:receiver-confirmed");
+    expect(persistedSource.events.filter((event: any) => event.event_type === "memory_handoff_claimed")).toHaveLength(1);
+    expect(claimCalls).toBe(1);
+
+    const duplicate = await client.callTool({
+      name: "tyrant_resolve_memory_handoff",
+      arguments: {
+        schema_version: 1, source_task_id: source.task.id, handoff_id: handoffId,
+        request_id: "manual-claimed-conflicting-resolution", resolution: "claim_not_consumed",
+        summary: "Conflicting later report.", evidence_ref: "ai-memory:provider-check:conflict",
+      },
+    });
+    expect(duplicate.isError).toBe(true);
+    expect(claimCalls).toBe(1);
+  } finally { await close(); }
+});
+
+test("handoff resolution is rejected while the original provider claim is still running", async () => {
+  const project = join(sandbox, "handoff-claim-active-project");
+  await mkdir(project);
+  const handoffId = "active-claim-handoff";
+  let announceClaimStarted!: () => void;
+  let finishClaim!: (result: Record<string, any>) => void;
+  const claimStarted = new Promise<void>((resolve) => { announceClaimStarted = resolve; });
+  const unresolvedClaim = new Promise<Record<string, any>>((resolve) => { finishClaim = resolve; });
+  const aiMemory = {
+    async loadContext(input: { resume: boolean; claimHandoff?: boolean }) {
+      if (!input.resume) return { status: "ready", context: "Project history", references: [], handoffStatus: "none" };
+      if (input.claimHandoff) {
+        announceClaimStarted();
+        return unresolvedClaim;
+      }
+      return { status: "incomplete", context: "Local checkpoint only", references: [], handoffStatus: "uncertain", errorCode: "handoff_claim_pending" };
+    },
+    async syncOutcome() { return { status: "synced", handoffStatus: "created", handoffId }; },
+  };
+  const { client, close } = await openClient(project, stateDirectory, aiMemory);
+  try {
+    const source = parseToolResult(await client.callTool({
+      name: "tyrant_prepare_task",
+      arguments: { schema_version: 1, task: "Prepare pending provider claim", request_id: "active-claim-source", host_id: "codex", session_id: "active-claim-source-session", resume_session: true },
+    }));
+    await client.callTool({
+      name: "tyrant_finish_task",
+      arguments: { schema_version: 1, task_id: source.task.id, request_id: "active-claim-finish", status: "handoff", summary: "Pause before claim", next_action: "Wait for claim result", host_id: "codex", session_id: "active-claim-source-session" },
+    });
+    const pendingPrepare = client.callTool({
+      name: "tyrant_prepare_task",
+      arguments: { schema_version: 1, task: "Start one handoff claim", request_id: "active-claim-receiver", host_id: "codex", session_id: "active-claim-receiver-session", resume_session: true },
+    });
+    await claimStarted;
+    const blockedResolution = await client.callTool({
+      name: "tyrant_resolve_memory_handoff",
+      arguments: {
+        schema_version: 1, source_task_id: source.task.id, handoff_id: handoffId,
+        request_id: "active-claim-resolution", resolution: "claim_not_consumed",
+        summary: "Attempted to reconcile before the in-flight claim completed.", evidence_ref: "ai-memory:provider-check:open-handoff",
+      },
+    });
+    expect(blockedResolution.isError).toBe(true);
+    const error = JSON.parse((blockedResolution.content.find((item) => item.type === "text") as any).text);
+    expect(error.error.code).toBe("OPERATION_PENDING");
+
+    finishClaim({ status: "incomplete", context: "Claim result uncertain", references: [], handoffStatus: "uncertain", errorCode: "handoff_claim_uncertain" });
+    const receiver = parseToolResult(await pendingPrepare);
+    expect(receiver.resume_context).toMatchObject({ claim_status: "uncertain", provenance: "local_checkpoint" });
+  } finally {
+    finishClaim({ status: "incomplete", context: "Claim result uncertain", references: [], handoffStatus: "uncertain", errorCode: "handoff_claim_uncertain" });
+    await close();
+  }
+});
+
+test("a restart after durable claim intent but before provider call does not invent a claim", async () => {
+  const claimAttempts: Array<boolean | undefined> = [];
+  const aiMemory = {
+    async loadContext(input: { taskId?: string; resume: boolean; claimHandoff?: boolean }) {
+      if (!input.resume) return { status: "ready", context: "Project history", references: [], handoffStatus: "none" };
+      claimAttempts.push(input.claimHandoff);
+      return { status: "incomplete", context: "Local checkpoint remains advisory", references: [], handoffStatus: "uncertain", errorCode: "handoff_claim_pending" };
+    },
+    async syncOutcome() { return { status: "synced", handoffStatus: "created", handoffId: "preclaim-handoff" }; },
+  };
+  const firstProcess = await openClient(autoHandoffPreclaimProject, stateDirectory, aiMemory);
+  let sourceTaskId = "";
+  try {
+    const source = parseToolResult(await firstProcess.client.callTool({
+      name: "tyrant_prepare_task",
+      arguments: { schema_version: 1, task: "Prepare a pre-claim restart", request_id: "preclaim-source", host_id: "codex", session_id: "preclaim-source-session", resume_session: true },
+    }));
+    sourceTaskId = source.task.id;
+    await firstProcess.client.callTool({
+      name: "tyrant_checkpoint",
+      arguments: { schema_version: 1, task_id: sourceTaskId, request_id: "preclaim-checkpoint", phase: "implementation", last_reliable_step: "Saved local progress", next_action: "Resume from this checkpoint" },
+    });
+    await firstProcess.client.callTool({
+      name: "tyrant_finish_task",
+      arguments: { schema_version: 1, task_id: sourceTaskId, request_id: "preclaim-finish", status: "handoff", summary: "Pause before provider claim", next_action: "Resume from this checkpoint", host_id: "codex", session_id: "preclaim-source-session" },
+    });
+  } finally { await firstProcess.close(); }
+
+  // Model process termination after the durable intent commits and before AI-Memory is called.
+  const store = new TyrantStore({ projectRoot: autoHandoffPreclaimProject, stateDirectory });
+  try { expect(store.recordMemoryHandoffClaimIntent({ source_task_id: sourceTaskId, handoff_id: "preclaim-handoff" })).toBe(true); }
+  finally { store.close(); }
+
+  const restarted = await openClient(autoHandoffPreclaimProject, stateDirectory, aiMemory);
+  try {
+    const resumed = parseToolResult(await restarted.client.callTool({
+      name: "tyrant_prepare_task",
+      arguments: { schema_version: 1, task: "Resume with unconfirmed provider state", request_id: "preclaim-resume", host_id: "codex", session_id: "preclaim-resume-session", resume_session: true },
+    }));
+    expect(claimAttempts).toEqual([false]);
+    expect(resumed.resume_context).toMatchObject({ claim_status: "uncertain", provenance: "local_checkpoint" });
+    expect(resumed.resume_context.checkpoint.next_action).toBe("Resume from this checkpoint");
+  } finally { await restarted.close(); }
+});
+
+test("a provider-accepted claim followed by a local insert failure stays uncertain after restart", async () => {
+  let providerAccepted = false;
+  let claimCalls = 0;
+  const aiMemory = {
+    async loadContext(input: { taskId?: string; resume: boolean; claimHandoff?: boolean }) {
+      if (!input.resume) return { status: "ready", context: "Project history", references: [], handoffStatus: "none" };
+      if (input.claimHandoff) {
+        claimCalls += 1;
+        providerAccepted = true;
+        return { status: "ready", context: "Provider confirmed the first claim", references: ["ai-memory:handoff:crash-handoff"], handoffStatus: "claimed" };
+      }
+      return {
+        status: "incomplete", context: providerAccepted ? "Unconfirmed local checkpoint" : "Handoff claim was not attempted",
+        references: [], handoffStatus: "uncertain", errorCode: "handoff_claim_pending",
+      };
+    },
+    async syncOutcome() { return { status: "synced", handoffStatus: "created", handoffId: "crash-handoff" }; },
+  };
+  const graphify = { async loadContext() { return { status: "ready", mapStatus: "current", context: "Current graph", references: [] }; } };
+
+  const initial = await openClient(autoHandoffCrashProject, stateDirectory, aiMemory, graphify);
+  let sourceTaskId = "";
+  try {
+    const source = parseToolResult(await initial.client.callTool({
+      name: "tyrant_prepare_task",
+      arguments: { schema_version: 1, task: "Prepare a crash-safe handoff", request_id: "crash-handoff-source", host_id: "codex", session_id: "crash-handoff-source-session", resume_session: true },
+    }));
+    sourceTaskId = source.task.id;
+    await initial.client.callTool({
+      name: "tyrant_checkpoint",
+      arguments: { schema_version: 1, task_id: sourceTaskId, request_id: "crash-handoff-checkpoint", phase: "implementation", last_reliable_step: "Durable checkpoint written", next_action: "Resume safely" },
+    });
+    await initial.client.callTool({
+      name: "tyrant_finish_task",
+      arguments: { schema_version: 1, task_id: sourceTaskId, request_id: "crash-handoff-finish", status: "handoff", summary: "Pause with a durable checkpoint", next_action: "Resume safely", host_id: "codex", session_id: "crash-handoff-source-session" },
+    });
+
+    const database = new Database(join(stateDirectory, "tyrant.sqlite3"));
+    try {
+      database.exec("CREATE TRIGGER fail_receiver_insert BEFORE INSERT ON tasks BEGIN SELECT RAISE(ABORT, 'injected_local_commit_failure'); END;");
+    } finally { database.close(); }
+
+    const failed = await initial.client.callTool({
+      name: "tyrant_prepare_task",
+      arguments: { schema_version: 1, task: "Resume after provider claim", request_id: "crash-handoff-receiver-failed", host_id: "codex", session_id: "crash-handoff-receiver-failed-session", resume_session: true },
+    });
+    expect(failed.isError).toBe(true);
+    expect(claimCalls).toBe(1);
+  } finally {
+    await initial.close();
+  }
+
+  const database = new Database(join(stateDirectory, "tyrant.sqlite3"));
+  try { database.exec("DROP TRIGGER fail_receiver_insert;"); } finally { database.close(); }
+
+  const restarted = await openClient(autoHandoffCrashProject, stateDirectory, aiMemory, graphify);
+  try {
+    const resumed = parseToolResult(await restarted.client.callTool({
+      name: "tyrant_prepare_task",
+      arguments: { schema_version: 1, task: "Resume after restart with uncertainty", request_id: "crash-handoff-receiver-retry", host_id: "codex", session_id: "crash-handoff-receiver-retry-session", resume_session: true },
+    }));
+    const source = parseToolResult(await restarted.client.callTool({ name: "tyrant_get_task", arguments: { schema_version: 1, task_id: sourceTaskId } }));
+    expect(claimCalls).toBe(1);
+    expect(resumed.resume_context).toMatchObject({ claim_status: "uncertain", provenance: "local_checkpoint" });
+    expect(source.events.filter((event: any) => event.event_type === "memory_handoff_claim_started")).toHaveLength(1);
+    expect(source.events.filter((event: any) => event.event_type === "memory_handoff_claimed")).toHaveLength(0);
+  } finally { await restarted.close(); }
+});
+
+test("concurrent receivers cannot both become the recorded owner of one handoff", async () => {
+  const claimAttempts: Array<boolean | undefined> = [];
+  const aiMemory = {
+    async loadContext(input: { taskId?: string; resume: boolean; claimHandoff?: boolean }) {
+      if (!input.resume) return { status: "ready", context: "Project history", references: [], handoffStatus: "none" };
+      claimAttempts.push(input.claimHandoff);
+      return input.claimHandoff
+        ? { status: "ready", context: "One receiver claimed the handoff", references: ["ai-memory:handoff:race-handoff"], handoffStatus: "claimed" }
+        : { status: "incomplete", context: "Local checkpoint only", references: [], handoffStatus: "uncertain", errorCode: "handoff_claim_pending" };
+    },
+    async syncOutcome() { return { status: "synced", handoffStatus: "created", handoffId: "race-handoff" }; },
+  };
+  const graphify = { async loadContext() { return { status: "ready", mapStatus: "current", context: "Current graph", references: [] }; } };
+  const { client, close } = await openClient(autoHandoffRaceProject, stateDirectory, aiMemory, graphify);
+  try {
+    const source = parseToolResult(await client.callTool({
+      name: "tyrant_prepare_task",
+      arguments: { schema_version: 1, task: "Prepare a concurrent handoff", request_id: "race-handoff-source", host_id: "codex", session_id: "race-handoff-source-session", resume_session: true },
+    }));
+    await client.callTool({
+      name: "tyrant_finish_task",
+      arguments: { schema_version: 1, task_id: source.task.id, request_id: "race-handoff-finish", status: "handoff", summary: "Pause for a concurrent resume", next_action: "Continue once", host_id: "codex", session_id: "race-handoff-source-session" },
+    });
+
+    const [first, second] = await Promise.all([
+      client.callTool({ name: "tyrant_prepare_task", arguments: { schema_version: 1, task: "Receiver one", request_id: "race-handoff-receiver-one", host_id: "codex", session_id: "race-handoff-session-one", resume_session: true } }),
+      client.callTool({ name: "tyrant_prepare_task", arguments: { schema_version: 1, task: "Receiver two", request_id: "race-handoff-receiver-two", host_id: "codex", session_id: "race-handoff-session-two", resume_session: true } }),
+    ]);
+    const results = [parseToolResult(first), parseToolResult(second)];
+    const persistedSource = parseToolResult(await client.callTool({ name: "tyrant_get_task", arguments: { schema_version: 1, task_id: source.task.id } }));
+    const claims = persistedSource.events.filter((event: any) => event.event_type === "memory_handoff_claimed");
+
+    expect(claimAttempts.sort()).toEqual([false, true]);
+    expect(results.filter((item) => item.resume_context?.claim_status === "claimed")).toHaveLength(1);
+    expect(results.filter((item) => item.resume_context?.claim_status === "uncertain")).toHaveLength(1);
+    expect(claims).toHaveLength(1);
+    expect(claims[0].evidence_refs).toContain(`tyrant-task:${results.find((item) => item.resume_context?.claim_status === "claimed")?.task.id}`);
+  } finally { await close(); }
 });
 
 test("automatic preparation reports ambiguous handoffs without blocking user work", async () => {

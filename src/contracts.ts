@@ -157,6 +157,28 @@ export const syncMemoryInput = z.object({
   request_id: requestId,
   session_id: optionalText(256),
 });
+
+export const resolveMemoryHandoffInput = z.object({
+  schema_version: schemaVersion,
+  source_task_id: taskId,
+  handoff_id: shortText(256),
+  request_id: requestId,
+  resolution: z.enum(["claim_confirmed", "claim_not_consumed"]),
+  receiver_task_id: taskId.optional(),
+  summary: shortText(400).describe("Record how provider state was verified. Do not include credentials."),
+  evidence_ref: evidenceReference.describe("A reference to the verified AI-Memory provider state."),
+  actor: optionalText(80),
+  host_id: optionalText(128),
+  session_id: optionalText(256),
+}).superRefine((input, context) => {
+  if (input.resolution === "claim_confirmed" && !input.receiver_task_id) {
+    context.addIssue({ code: "custom", path: ["receiver_task_id"], message: "A confirmed claim must identify its local receiver task." });
+  }
+  if (input.resolution === "claim_not_consumed" && input.receiver_task_id) {
+    context.addIssue({ code: "custom", path: ["receiver_task_id"], message: "An unconsumed handoff cannot have a receiver task." });
+  }
+});
+
 export const finishTaskInput = z.object({
   schema_version: schemaVersion,
   task_id: taskId,
@@ -177,4 +199,5 @@ export type RecordEventInput = z.infer<typeof recordEventInput>;
 export type RecordEvidenceInput = z.infer<typeof recordEvidenceInput>;
 export type FinishTaskInput = z.infer<typeof finishTaskInput>;
 export type SyncMemoryInput = z.infer<typeof syncMemoryInput>;
+export type ResolveMemoryHandoffInput = z.infer<typeof resolveMemoryHandoffInput>;
 

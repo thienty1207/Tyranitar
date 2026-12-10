@@ -341,7 +341,7 @@ function contextFor(input: HostHookInput, prepared: Record<string, any>, skillLo
       ...(resumeCheckpoint ? [
         "",
         "### Prior task handoff and local checkpoint",
-        `Source task: ${safeString(resumeContext?.source_task_id, 128) || "unknown"}; ${safeString(resumeContext?.source_task_summary, 500) || "prior project task"}. The handoff was claimed from ai-memory; treat it as historical evidence and verify against the current repository.`,
+        `Source task: ${safeString(resumeContext?.source_task_id, 128) || "unknown"}; ${safeString(resumeContext?.source_task_summary, 500) || "prior project task"}. Claim status: ${safeString(resumeContext?.claim_status, 40) || "uncertain"}; provenance: ${safeString(resumeContext?.provenance, 40) || "local_checkpoint"}. Treat the checkpoint as historical evidence and verify against the current repository.`,
         `Phase: ${safeString(resumeCheckpoint.phase, 80) || "unknown"}.`,
         `Last reliable step: ${safeString(resumeCheckpoint.last_reliable_step, 500) || "not recorded"}.`,
         `Next action: ${safeString(resumeCheckpoint.next_action, 500) || "not recorded"}.`,
@@ -388,12 +388,31 @@ function contextFor(input: HostHookInput, prepared: Record<string, any>, skillLo
     result = render(memory, graph, providerTextReduced);
   }
   if (result.length > maxChars) {
-      const message = `Tyrant context exceeded ${maxChars} characters for ${input.host_id}; optional context was omitted.`;
+    const message = `Tyrant context exceeded ${maxChars} characters for ${input.host_id}; optional context was omitted.`;
     return {
       text: `## Tyrant context notice\n${message}`,
+      injected_skill_ids: [] as string[],
+      omitted_skill_ids: skillLoads.filter((skill) => skill.status === "loaded").map((skill) => skill.skill_id),
+      deferred_skill_ids: route.filter((item) => safeString(item.phase, 80) === "post_implementation")
+        .map((item) => safeString(item.skill_id, 128)).filter(Boolean),
+      status: "degraded" as const,
     };
   }
-  return { text: result };
+  const injectedSkillIds = skillLoads.filter((skill) => {
+    const phase = safeString(route.find((item) => item.skill_id === skill.skill_id)?.phase, 80);
+    const block = skillBlock(skill, phase);
+    return block.length > 0 && result.includes(block);
+  }).map((skill) => skill.skill_id);
+  const injected = new Set(injectedSkillIds);
+  return {
+    text: result,
+    injected_skill_ids: injectedSkillIds,
+    omitted_skill_ids: skillLoads.filter((skill) => skill.status === "loaded" && !injected.has(skill.skill_id)).map((skill) => skill.skill_id),
+    deferred_skill_ids: route.filter((item) => safeString(item.phase, 80) === "post_implementation")
+      .map((item) => safeString(item.skill_id, 128)).filter(Boolean),
+    status: injectedSkillIds.length === skillLoads.filter((skill) => skill.status === "loaded").length
+      ? "ready" as const : "degraded" as const,
+  };
 }
 
 export async function prepareAutomaticHostContext(
@@ -535,6 +554,13 @@ export async function prepareAutomaticHostContext(
     provider_gaps: providerGaps,
     skill_loads: skillLoads.map(({ content: _content, ...publicLoad }) => publicLoad),
     loaded_skills: skillLoads.filter((skill) => skill.status === "loaded"),
+    injected_skills: skillLoads.filter((skill) => formattedContext.injected_skill_ids.includes(skill.skill_id)),
+    skill_injection: {
+      injected_skill_ids: formattedContext.injected_skill_ids,
+      omitted_skill_ids: formattedContext.omitted_skill_ids,
+      deferred_skill_ids: formattedContext.deferred_skill_ids,
+      status: formattedContext.status,
+    },
     context: formattedContext.text,
     core_skill_source_id: catalogCore?.upstream_skill_id ?? "tyrant-matt-orchestrator",
   };
@@ -542,15 +568,15 @@ export async function prepareAutomaticHostContext(
 }
 
 export async function recordAutomaticSkillInjection(
-  preflight: Pick<Awaited<ReturnType<typeof prepareAutomaticHostContext>>, "task_id" | "request_id" | "host_id" | "session_id" | "loaded_skills"> & { context_injected: true },
+  preflight: Pick<Awaited<ReturnType<typeof prepareAutomaticHostContext>>, "task_id" | "request_id" | "host_id" | "session_id"> & { injected_skills?: HostSkillLoadResult[]; context_injected: true },
   callTool: TyrantToolCaller,
 ) {
   let recorded = 0;
   const errors: string[] = [];
-  for (const skill of preflight.loaded_skills) {
+  for (const skill of preflight.injected_skills ?? []) {
     try {
       const evidenceRef = `host-hook://${preflight.host_id}/${preflight.request_id}/${skill.skill_id}`;
-      await callTool("tyrant_record_event", {
+      const response = await callTool("tyrant_record_event", {
         schema_version: 1,
         task_id: preflight.task_id,
         request_id: `skill-${createHash("sha256").update(evidenceRef).digest("hex").slice(0, 56)}`,
@@ -563,6 +589,24 @@ export async function recordAutomaticSkillInjection(
         host_id: preflight.host_id,
         session_id: preflight.session_id,
       });
+      if (!isRecord(response) || response.isError === true) {
+        errors.push(`${skill.skill_id}:event_record_failed`);
+        continue;
+      }
+      const data = isRecord(response.structuredContent)
+        ? response.structuredContent
+        : (() => {
+          const text = Array.isArray(response.content)
+            ? response.content.find((item: unknown) => isRecord(item) && item.type === "text")
+            : undefined;
+          if (!isRecord(text) || typeof text.text !== "string") return undefined;
+          try { return JSON.parse(text.text); } catch { return undefined; }
+        })();
+      if (!isRecord(data) || !isRecord(data.event)
+        || data.event.event_type !== "skill_loaded" || data.event.skill_id !== skill.skill_id) {
+        errors.push(`${skill.skill_id}:event_record_failed`);
+        continue;
+      }
       recorded += 1;
     } catch {
       errors.push(`${skill.skill_id}:event_record_failed`);

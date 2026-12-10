@@ -13,64 +13,22 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  prepare-upstreams:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check out tagged source
-        uses: actions/checkout@v6
-
-      - name: Set up Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.4
-
-      - name: Install locked dependencies
-        run: bun install --frozen-lockfile
-
-      - name: Resolve latest stable runtimes and skills
-        run: |
-          bun run scripts/refresh-runtime-manifest.ts
-          bun run scripts/refresh-vendored-skills.ts
-
-      - name: Share the upstream snapshot with platform builds
-        uses: actions/upload-artifact@v4
-        with:
-          name: tyrant-upstream-snapshot
-          path: |
-            vendor/**
-            src/routing/catalog.ts
-            src/routing/skill-integrity.ts
-          if-no-files-found: error
-          retention-days: 1
-
   windows-release:
-    needs: prepare-upstreams
     runs-on: windows-latest
     steps:
       - name: Check out tagged source
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Set up Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.4.4
 
       - name: Install locked dependencies
         run: bun install --frozen-lockfile
 
-      - name: Download the latest upstream snapshot
-        uses: actions/download-artifact@v4
-        with:
-          name: tyrant-upstream-snapshot
-          path: upstream-snapshot
-
-      - name: Overlay the latest upstream snapshot
-        shell: pwsh
-        run: |
-          Remove-Item -LiteralPath vendor -Recurse -Force
-          Copy-Item -LiteralPath upstream-snapshot/vendor -Destination vendor -Recurse
-          Copy-Item -LiteralPath upstream-snapshot/src/routing/catalog.ts -Destination src/routing/catalog.ts -Force
-          Copy-Item -LiteralPath upstream-snapshot/src/routing/skill-integrity.ts -Destination src/routing/skill-integrity.ts -Force
+      - name: Verify source-pinned release inputs
+        run: bun run scripts/verify-release-inputs.ts
 
       - name: Typecheck
         run: bun run typecheck
@@ -90,7 +48,7 @@ jobs:
         run: ./scripts/package-release.ps1 -ReleaseTag '${{ github.ref_name }}'
 
       - name: Upload Windows release asset
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: tyrant-windows-release
           path: dist/tyrant-engine-*-windows-x64.zip
@@ -98,32 +56,21 @@ jobs:
           retention-days: 1
 
   linux-release:
-    needs: prepare-upstreams
     runs-on: ubuntu-latest
     steps:
       - name: Check out tagged source
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Set up Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.4.4
 
       - name: Install locked dependencies
         run: bun install --frozen-lockfile
 
-      - name: Load the latest upstream snapshot
-        uses: actions/download-artifact@v4
-        with:
-          name: tyrant-upstream-snapshot
-          path: upstream-snapshot
-
-      - name: Overlay the latest upstream snapshot
-        run: |
-          rm -rf vendor
-          cp -R upstream-snapshot/vendor vendor
-          cp upstream-snapshot/src/routing/catalog.ts src/routing/catalog.ts
-          cp upstream-snapshot/src/routing/skill-integrity.ts src/routing/skill-integrity.ts
+      - name: Verify source-pinned release inputs
+        run: bun run scripts/verify-release-inputs.ts
 
       - name: Check Linux installer and package scripts
         run: bash -n installers/install.sh installers/tyrant.sh scripts/package-release.sh
@@ -141,7 +88,7 @@ jobs:
         run: bash scripts/package-release.sh '${{ github.ref_name }}'
 
       - name: Upload Linux release asset
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: tyrant-linux-release
           path: dist/tyrant-engine-*-linux-x64.tar.gz
@@ -155,17 +102,17 @@ jobs:
       contents: write
     steps:
       - name: Check out tagged source
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Download platform release assets
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: tyrant-*-release
           path: release-assets
           merge-multiple: true
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           name: Tyrant ${{ github.ref_name }}
           body: |
@@ -185,7 +132,7 @@ jobs:
 
             Then run `tyrant setup` in your AI-Memory vault folder and `tyrant init` in each project. Use `tyrant update` to install the latest Tyrant release and refresh the latest upstream runtimes and skills.
 
-            Version 0.1.2 also makes missing provider context advisory, adds task state cleanup, and documents local plaintext SQLite state.
+            This release packages the upstream skill and runtime snapshots committed with its Tyrant source tag. Use `tyrant update` to refresh managed components to current upstream versions.
           files: |
             release-assets/tyrant-engine-*-windows-x64.zip
             release-assets/tyrant-engine-*-linux-x64.tar.gz

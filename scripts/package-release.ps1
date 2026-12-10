@@ -19,13 +19,15 @@ if ($ReleaseTag -cne $expectedTag) { throw 'release_tag_version_mismatch' }
 $required = @(
   'package.json', 'bun.lock', 'README.md', 'LICENSE', 'src\cli.ts', 'src\index.ts',
   'integrations\command-hook.js', 'integrations\dsh\index.js', 'integrations\opencode\index.js',
-  'vendor\skills\manifest.json', 'vendor\upstream-runtimes.json', 'scripts\refresh-runtime-manifest.ts', 'scripts\refresh-vendored-skills.ts', 'installers\tyrant.cmd'
+  'vendor\skills\manifest.json', 'vendor\upstream-runtimes.json', 'scripts\refresh-runtime-manifest.ts', 'scripts\refresh-vendored-skills.ts', 'scripts\verify-release-inputs.ts', 'scripts\benchmark-graphify.ts', 'installers\tyrant.cmd'
 )
 foreach ($path in $required) {
   if (-not (Test-Path -LiteralPath (Join-Path $RepositoryRoot $path) -PathType Leaf)) {
     throw "release_payload_missing:$($path.Replace('\', '/'))"
   }
 }
+& bun run (Join-Path $RepositoryRoot 'scripts\verify-release-inputs.ts')
+if ($LASTEXITCODE -ne 0) { throw 'release_inputs_not_pinned' }
 
 $outputDirectory = if ($DestinationDirectory) { [IO.Path]::GetFullPath($DestinationDirectory) } else { Join-Path $RepositoryRoot 'dist' }
 $archivePath = Join-Path $outputDirectory "tyrant-engine-$($manifest.version)-windows-x64.zip"
@@ -52,6 +54,10 @@ try {
   foreach ($file in @('refresh-runtime-manifest.ts', 'refresh-vendored-skills.ts')) {
     Copy-Item -LiteralPath (Join-Path $RepositoryRoot "scripts\$file") -Destination (Join-Path $stageRoot "scripts\$file")
   }
+  Copy-Item -LiteralPath (Join-Path $RepositoryRoot 'scripts\verify-release-inputs.ts') -Destination (Join-Path $stageRoot 'scripts\verify-release-inputs.ts')
+  Copy-Item -LiteralPath (Join-Path $RepositoryRoot 'scripts\benchmark-graphify.ts') -Destination (Join-Path $stageRoot 'scripts\benchmark-graphify.ts')
+  & bun run (Join-Path $RepositoryRoot 'scripts\verify-release-inputs.ts') --provenance (Join-Path $stageRoot 'provenance.json')
+  if ($LASTEXITCODE -ne 0) { throw 'release_provenance_failed' }
 
   $unexpectedNodeModules = Get-ChildItem -LiteralPath $stageRoot -Directory -Recurse -Force | Where-Object { $_.Name -ceq 'node_modules' }
   if ($unexpectedNodeModules) { throw 'release_archive_contains_node_modules' }
@@ -65,7 +71,7 @@ try {
         throw 'release_archive_path_invalid'
       }
     }
-    foreach ($path in @('package.json', 'bun.lock', 'src/cli.ts', 'src/index.ts', 'integrations/command-hook.js', 'integrations/dsh/index.js', 'vendor/skills/manifest.json', 'vendor/upstream-runtimes.json', 'scripts/refresh-runtime-manifest.ts', 'scripts/refresh-vendored-skills.ts', 'installers/tyrant.cmd')) {
+    foreach ($path in @('package.json', 'bun.lock', 'provenance.json', 'src/cli.ts', 'src/index.ts', 'integrations/command-hook.js', 'integrations/dsh/index.js', 'vendor/skills/manifest.json', 'vendor/upstream-runtimes.json', 'scripts/refresh-runtime-manifest.ts', 'scripts/refresh-vendored-skills.ts', 'scripts/verify-release-inputs.ts', 'scripts/benchmark-graphify.ts', 'installers/tyrant.cmd')) {
       if ($entries -cnotcontains $path) { throw "release_archive_payload_missing:$path" }
     }
     if ($entries | Where-Object { $_ -match '(^|/)node_modules/' -or $_ -match '(^|/)\.git/' -or $_ -match '(^|/)tests?/' }) {

@@ -10,9 +10,10 @@ EXPECTED_TAG="v$VERSION"
 if [[ -z "$RELEASE_TAG" ]]; then RELEASE_TAG="$EXPECTED_TAG"; fi
 if [[ "$RELEASE_TAG" != "$EXPECTED_TAG" ]]; then echo "release_tag_version_mismatch" >&2; exit 2; fi
 
-for required in package.json bun.lock README.md LICENSE src/cli.ts src/index.ts integrations/command-hook.js integrations/dsh/index.js integrations/opencode/index.js vendor/skills/manifest.json vendor/upstream-runtimes.json scripts/refresh-runtime-manifest.ts scripts/refresh-vendored-skills.ts installers/tyrant.sh; do
+for required in package.json bun.lock README.md LICENSE src/cli.ts src/index.ts integrations/command-hook.js integrations/dsh/index.js integrations/opencode/index.js vendor/skills/manifest.json vendor/upstream-runtimes.json scripts/refresh-runtime-manifest.ts scripts/refresh-vendored-skills.ts scripts/verify-release-inputs.ts scripts/benchmark-graphify.ts installers/tyrant.sh; do
   [[ -f "$ROOT/$required" ]] || { echo "release_payload_missing:$required" >&2; exit 2; }
 done
+"$BUN_PATH" run "$ROOT/scripts/verify-release-inputs.ts"
 
 DIST="$ROOT/dist"
 ARCHIVE="$DIST/tyrant-engine-$VERSION-linux-x64.tar.gz"
@@ -27,7 +28,8 @@ cp -R "$ROOT/src/." "$STAGE/src/"
 cp -R "$ROOT/integrations/." "$STAGE/integrations/"
 cp -R "$ROOT/vendor/." "$STAGE/vendor/"
 cp "$ROOT/package.json" "$ROOT/bun.lock" "$ROOT/README.md" "$ROOT/LICENSE" "$STAGE/"
-cp "$ROOT/scripts/refresh-runtime-manifest.ts" "$ROOT/scripts/refresh-vendored-skills.ts" "$STAGE/scripts/"
+cp "$ROOT/scripts/refresh-runtime-manifest.ts" "$ROOT/scripts/refresh-vendored-skills.ts" "$ROOT/scripts/verify-release-inputs.ts" "$ROOT/scripts/benchmark-graphify.ts" "$STAGE/scripts/"
+"$BUN_PATH" run "$ROOT/scripts/verify-release-inputs.ts" --provenance "$STAGE/provenance.json"
 cp "$ROOT/installers/tyrant.sh" "$STAGE/installers/tyrant.sh"
 chmod 700 "$STAGE/installers/tyrant.sh"
 
@@ -35,7 +37,7 @@ if find "$STAGE" \( -name node_modules -o -name .git -o -name '*.sqlite3' \) -pr
   echo "release_archive_contains_development_files" >&2
   exit 2
 fi
-(cd "$STAGE" && tar -czf "$TMP_ARCHIVE" package.json bun.lock README.md LICENSE src integrations vendor scripts installers/tyrant.sh)
+(cd "$STAGE" && tar -czf "$TMP_ARCHIVE" package.json bun.lock README.md LICENSE provenance.json src integrations vendor scripts installers/tyrant.sh)
 tar -tzf "$TMP_ARCHIVE" | while IFS= read -r entry; do
   [[ -n "$entry" ]] || continue
   if [[ "$entry" == /* || "$entry" == *"/../"* || "$entry" == ".." || "$entry" == "./"* ]]; then

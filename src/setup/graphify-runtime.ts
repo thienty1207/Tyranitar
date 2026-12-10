@@ -31,8 +31,9 @@ export type GraphifyRuntimeOptions = {
   arch?: string;
   graphifyExecutable?: string | null;
   uvExecutable?: string | null;
-  runCommand?: (executable: string, args: string[], env?: Record<string, string>, timeoutMs?: number) => Promise<GraphifyCommandResult>;
-  bootstrapUv?: (stateDirectory: string, platform: NodeJS.Platform, arch: string) => Promise<string>;
+  signal?: AbortSignal;
+  runCommand?: (executable: string, args: string[], env?: Record<string, string>, timeoutMs?: number, signal?: AbortSignal) => Promise<GraphifyCommandResult>;
+  bootstrapUv?: (stateDirectory: string, platform: NodeJS.Platform, arch: string, signal?: AbortSignal) => Promise<string>;
   fetcher?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
   graphifyWheel?: RuntimeManifest["graphify"]["wheel"];
 };
@@ -63,17 +64,27 @@ function configuredUvExecutable(options: GraphifyRuntimeOptions): string | undef
     || Bun.which("uv") || Bun.which("uv.exe") || undefined;
 }
 
-async function defaultRunCommand(executable: string, args: string[], env?: Record<string, string>, timeoutMs = 5_000): Promise<GraphifyCommandResult> {
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw new Error("graphify_cancelled");
+}
+
+function timedSignal(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+  return signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
+}
+
+async function defaultRunCommand(executable: string, args: string[], env?: Record<string, string>, timeoutMs = 5_000, signal?: AbortSignal): Promise<GraphifyCommandResult> {
   try {
     const result = await execFile(executable, args, {
       windowsHide: true,
       maxBuffer: 2 * 1024 * 1024,
       encoding: "utf8",
       timeout: Math.max(250, Math.min(10 * 60_000, timeoutMs)),
+      ...(signal ? { signal } : {}),
       ...(env ? { env } : {}),
     });
     return { exitCode: 0, stdout: result.stdout, stderr: result.stderr };
   } catch (error) {
+    throwIfAborted(signal);
     const value = error as NodeJS.ErrnoException & { code?: number; stdout?: string; stderr?: string };
     if (typeof value.code === "number") return { exitCode: value.code, stdout: value.stdout ?? "", stderr: value.stderr };
     if (value.code === "ENOENT") return { exitCode: 127, stdout: "" };
@@ -99,20 +110,24 @@ async function readVersion(
   executable: string,
   runCommand: NonNullable<GraphifyRuntimeOptions["runCommand"]>,
   env: Record<string, string>,
+  signal?: AbortSignal,
 ): Promise<string | undefined> {
-  const result = await runCommand(executable, ["--version"], env, 5_000);
+  throwIfAborted(signal);
+  const result = await runCommand(executable, ["--version"], env, 5_000, signal);
+  throwIfAborted(signal);
   if (result.exitCode !== 0) return undefined;
   return parseGraphifyVersion(result.stdout);
 }
 
 export async function graphifyRuntimeStatus(options: GraphifyRuntimeOptions = {}): Promise<GraphifyRuntimeStatus> {
+  throwIfAborted(options.signal);
   const stateDirectory = userStateDirectory(options);
   const runCommand = options.runCommand ?? defaultRunCommand;
   const probeEnv = sanitizedProbeEnvironment(options.env ?? process.env);
   const configured = configuredGraphifyExecutable(options);
   if (configured.explicit) {
     if (!configured.path) return { status: "missing" };
-    const version = await readVersion(configured.path, runCommand, probeEnv);
+    const version = await readVersion(configured.path, runCommand, probeEnv, options.signal);
     if (!version) return { status: "missing", executable: configured.path };
     return version === GRAPHIFY_PINNED_VERSION
       ? { status: "ready", source: "system", version, executable: configured.path }
@@ -120,13 +135,13 @@ export async function graphifyRuntimeStatus(options: GraphifyRuntimeOptions = {}
   }
 
   const systemExecutable = configured.path;
-  const systemVersion = systemExecutable ? await readVersion(systemExecutable, runCommand, probeEnv) : undefined;
+  const systemVersion = systemExecutable ? await readVersion(systemExecutable, runCommand, probeEnv, options.signal) : undefined;
   if (systemExecutable && systemVersion === GRAPHIFY_PINNED_VERSION) {
     return { status: "ready", source: "system", version: systemVersion, executable: systemExecutable };
   }
 
   const managedExecutable = managedGraphifyExecutable(stateDirectory, options.platform ?? process.platform);
-  const managedVersion = existsSync(managedExecutable) ? await readVersion(managedExecutable, runCommand, probeEnv) : undefined;
+  const managedVersion = existsSync(managedExecutable) ? await readVersion(managedExecutable, runCommand, probeEnv, options.signal) : undefined;
   if (managedVersion === GRAPHIFY_PINNED_VERSION) {
     return { status: "ready", source: "managed", version: managedVersion, executable: managedExecutable };
   }
@@ -162,7 +177,8 @@ function managedUvEnvironment(stateDirectory: string, graphifyRoot: string, base
   return env;
 }
 
-async function bootstrapUv(stateDirectory: string, platform: NodeJS.Platform, arch: string, fetcher: NonNullable<GraphifyRuntimeOptions["fetcher"]>): Promise<string> {
+async function bootstrapUv(stateDirectory: string, platform: NodeJS.Platform, arch: string, fetcher: NonNullable<GraphifyRuntimeOptions["fetcher"]>, signal?: AbortSignal): Promise<string> {
+  throwIfAborted(signal);
   if ((platform !== "win32" && platform !== "linux") || arch !== "x64") throw new Error("uv_bootstrap_platform_unsupported");
   const asset = UV_ARCHIVES[platform];
   const root = join(stateDirectory, "runtimes", "uv");
@@ -175,10 +191,12 @@ async function bootstrapUv(stateDirectory: string, platform: NodeJS.Platform, ar
   try {
     let response: Response;
     try {
-      response = await fetcher(asset.url, { signal: AbortSignal.timeout(60_000), redirect: "follow" });
+      response = await fetcher(asset.url, { signal: timedSignal(signal, 60_000), redirect: "follow" });
     } catch {
+      throwIfAborted(signal);
       throw new Error("uv_download_failed");
     }
+    throwIfAborted(signal);
     if (!response.ok) throw new Error("uv_download_failed");
     const length = Number(response.headers.get("content-length") ?? 0);
     if (length > UV_MAX_DOWNLOAD_BYTES) throw new Error("uv_archive_too_large");
@@ -199,14 +217,14 @@ async function bootstrapUv(stateDirectory: string, platform: NodeJS.Platform, ar
         TYRANT_UV_EXTRACT_TO: extractionPath,
         TYRANT_UV_OUTPUT: stagedExecutable,
       } as Record<string, string>;
-      const extracted = await defaultRunCommand("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", buildUvExtractionCommand()], extractionEnv);
+      const extracted = await defaultRunCommand("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", buildUvExtractionCommand()], extractionEnv, 120_000, signal);
       if (extracted.exitCode !== 0 || !existsSync(stagedExecutable)) throw new Error("uv_extract_failed");
     } else {
-      const listed = await defaultRunCommand("tar", ["-tzf", archivePath], sanitizedProbeEnvironment(process.env));
+      const listed = await defaultRunCommand("tar", ["-tzf", archivePath], sanitizedProbeEnvironment(process.env), 120_000, signal);
       if (listed.exitCode !== 0 || !listed.stdout.trim()) throw new Error("uv_archive_invalid");
       const entries = listed.stdout.split(/\r?\n/).filter(Boolean);
       if (entries.some((entry) => entry.startsWith("/") || entry.split("/").some((part) => part === ".." || part === "."))) throw new Error("uv_archive_path_invalid");
-      const extracted = await defaultRunCommand("tar", ["-xzf", archivePath, "-C", extractionPath], sanitizedProbeEnvironment(process.env));
+      const extracted = await defaultRunCommand("tar", ["-xzf", archivePath, "-C", extractionPath], sanitizedProbeEnvironment(process.env), 120_000, signal);
       if (extracted.exitCode !== 0) throw new Error("uv_extract_failed");
       const candidates: string[] = [];
       async function findUv(directory: string): Promise<void> {
@@ -222,7 +240,7 @@ async function bootstrapUv(stateDirectory: string, platform: NodeJS.Platform, ar
       await copyFile(candidates[0]!, stagedExecutable);
       await chmod(stagedExecutable, 0o700);
     }
-    const versionCheck = await defaultRunCommand(stagedExecutable, ["--version"], sanitizedProbeEnvironment(process.env));
+    const versionCheck = await defaultRunCommand(stagedExecutable, ["--version"], sanitizedProbeEnvironment(process.env), 5_000, signal);
     if (versionCheck.exitCode !== 0 || parseUvVersion(versionCheck.stdout) !== UV_PINNED_VERSION) throw new Error("uv_version_mismatch");
 
     try {
@@ -238,25 +256,30 @@ async function bootstrapUv(stateDirectory: string, platform: NodeJS.Platform, ar
 }
 
 async function resolveUv(options: GraphifyRuntimeOptions, stateDirectory: string): Promise<string> {
+  throwIfAborted(options.signal);
   const configured = configuredUvExecutable(options);
   if (configured) {
     const runCommand = options.runCommand ?? defaultRunCommand;
-    const version = await runCommand(configured, ["--version"], sanitizedProbeEnvironment(options.env ?? process.env), 5_000);
+    const version = await runCommand(configured, ["--version"], sanitizedProbeEnvironment(options.env ?? process.env), 5_000, options.signal);
     if (version.exitCode === 0 && parseUvVersion(version.stdout)) return configured;
   }
   const managed = managedUvExecutable(stateDirectory, options.platform ?? process.platform);
   if (existsSync(managed)) {
     const runCommand = options.runCommand ?? defaultRunCommand;
-    const version = await runCommand(managed, ["--version"], sanitizedProbeEnvironment(options.env ?? process.env), 5_000);
+    const version = await runCommand(managed, ["--version"], sanitizedProbeEnvironment(options.env ?? process.env), 5_000, options.signal);
     if (version.exitCode === 0 && parseUvVersion(version.stdout) === UV_PINNED_VERSION) return managed;
     throw new Error("uv_managed_version_mismatch");
   }
-  const bootstrap = options.bootstrapUv ?? ((directory, platform, arch) => bootstrapUv(directory, platform, arch, options.fetcher ?? fetch));
-  return bootstrap(stateDirectory, options.platform ?? process.platform, options.arch ?? process.arch);
+  const bootstrap = options.bootstrapUv ?? ((directory, platform, arch, signal) => bootstrapUv(directory, platform, arch, options.fetcher ?? fetch, signal));
+  const uv = await bootstrap(stateDirectory, options.platform ?? process.platform, options.arch ?? process.arch, options.signal);
+  throwIfAborted(options.signal);
+  return uv;
 }
 
 export async function ensureGraphifyRuntime(options: GraphifyRuntimeOptions = {}): Promise<GraphifyRuntimeStatus & { status: "ready" }> {
+  throwIfAborted(options.signal);
   const initial = await graphifyRuntimeStatus(options);
+  throwIfAborted(options.signal);
   if (initial.status === "ready") return initial as GraphifyRuntimeStatus & { status: "ready" };
 
   const configured = configuredGraphifyExecutable(options);
@@ -272,6 +295,7 @@ export async function ensureGraphifyRuntime(options: GraphifyRuntimeOptions = {}
   const managedExecutable = managedGraphifyExecutable(stateDirectory, options.platform ?? process.platform);
   await mkdir(outputDirectory, { recursive: true });
   const uv = await resolveUv(options, stateDirectory);
+  throwIfAborted(options.signal);
   const runCommand = options.runCommand ?? defaultRunCommand;
   const env = managedUvEnvironment(stateDirectory, graphifyRoot, options.env ?? process.env);
   const wheel = options.graphifyWheel ?? upstreamRuntimeManifest.graphify.wheel;
@@ -283,12 +307,14 @@ export async function ensureGraphifyRuntime(options: GraphifyRuntimeOptions = {}
     || wheelUrl.username || wheelUrl.password || wheelUrl.hash
     || !wheelUrl.pathname.endsWith(`/${wheel.name}`)) throw new Error("graphify_asset_invalid");
   let wheelResponse: Response;
-  try { wheelResponse = await (options.fetcher ?? fetch)(wheelUrl, { signal: AbortSignal.timeout(60_000), redirect: "follow" }); }
-  catch { throw new Error("graphify_download_failed"); }
+  try { wheelResponse = await (options.fetcher ?? fetch)(wheelUrl, { signal: timedSignal(options.signal, 60_000), redirect: "follow" }); }
+  catch { throwIfAborted(options.signal); throw new Error("graphify_download_failed"); }
+  throwIfAborted(options.signal);
   if (!wheelResponse.ok) throw new Error("graphify_download_failed");
   const wheelLength = Number(wheelResponse.headers.get("content-length") ?? 0);
   if (wheelLength > 40 * 1024 * 1024) throw new Error("graphify_archive_too_large");
   const wheelBytes = new Uint8Array(await wheelResponse.arrayBuffer());
+  throwIfAborted(options.signal);
   if (wheelBytes.length > 40 * 1024 * 1024) throw new Error("graphify_archive_too_large");
   const wheelDigest = createHash("sha256").update(wheelBytes).digest("hex");
   if (wheelDigest !== wheel.sha256) throw new Error("graphify_checksum_mismatch");
@@ -300,12 +326,13 @@ export async function ensureGraphifyRuntime(options: GraphifyRuntimeOptions = {}
     result = await runCommand(uv, [
       "tool", "install", "--python", "3.13", "--python-preference", "only-managed",
       "--no-progress", wheelPath,
-    ], env, 10 * 60_000);
+    ], env, 10 * 60_000, options.signal);
   } finally {
     await rm(wheelStaging, { recursive: true, force: true });
   }
+  throwIfAborted(options.signal);
   if (result.exitCode !== 0) throw new Error("graphify_install_failed");
-  const version = await readVersion(managedExecutable, runCommand, env);
+  const version = await readVersion(managedExecutable, runCommand, env, options.signal);
   if (!version) throw new Error("graphify_install_unverified");
   if (version !== GRAPHIFY_PINNED_VERSION) throw new Error("graphify_version_mismatch");
   return { status: "ready", source: "managed", version, executable: managedExecutable };

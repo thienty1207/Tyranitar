@@ -50,7 +50,8 @@ test("Tyrant exposes every AI-Memory tool with its upstream schema and forwards 
     const listed = await client.listTools();
     const exposed = listed.tools.filter((tool) => tool.name.startsWith("tyrant_memory_"));
     expect(exposed).toHaveLength(27);
-    expect(listed.tools).toHaveLength(36);
+    expect(listed.tools).toHaveLength(37);
+    expect(listed.tools.map((tool) => tool.name)).toContain("tyrant_resolve_memory_handoff");
     for (const upstream of AI_MEMORY_UPSTREAM_TOOLS) {
       const wrapper = exposed.find((tool) => tool.name === `tyrant_${upstream.name}`);
       expect(wrapper).toBeDefined();

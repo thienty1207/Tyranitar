@@ -295,9 +295,17 @@ test("failed or consumed handoffs remain explicit without discarding query conte
   fixture.consumeHandoffWithoutBody();
   const provider = new AiMemoryProvider(configFor(fixture.url));
   const consumed = await provider.loadContext({ taskId: "task-consumed", summary: "Continue parser", resume: true });
-  expect(consumed.handoffStatus).toBe("claimed");
-  expect(consumed.context).toContain("Continue the parser");
-  expect(consumed.context).toContain("Run parser tests");
+  expect(consumed.status).toBe("incomplete");
+  expect(consumed.handoffStatus).toBe("uncertain");
+  expect(consumed.errorCode).toBe("handoff_claim_uncertain");
+  expect(consumed.context).not.toContain("Continue the parser");
+  expect(consumed.context).toContain("Earlier decision");
+
+  const retried = await provider.loadContext({ taskId: "task-consumed", summary: "Continue parser", resume: true, claimHandoff: false });
+  expect(retried.status).toBe("incomplete");
+  expect(retried.handoffStatus).toBe("uncertain");
+  expect(retried.errorCode).toBe("handoff_claim_pending");
+  expect(fixture.calls.filter((call) => call.name === "memory_handoff_accept")).toHaveLength(1);
 
   fixture.failNextHandoffList();
   const incomplete = await provider.loadContext({ taskId: "task-list-failure", summary: "Resume safely", resume: true });
@@ -595,6 +603,21 @@ test("outcome sync uses conditional page writes and creates one marked handoff",
   });
   expect(retry.handoffId).toBe("handoff-1");
   expect(fixture.handoffs).toHaveLength(1);
+});
+
+test("handoff outcome sync stays uncertain when a matching external handoff has no stable ID", async () => {
+  const fixture = await createMemoryFixture();
+  fixture.handoffs.push({ summary: "[tyrant-task:task-no-handoff-id] Existing outcome", next_steps: [], status: "open" } as any);
+  const provider = new AiMemoryProvider(configFor(fixture.url));
+  const foundWithoutId = await provider.syncOutcome({
+    taskId: "task-no-handoff-id", lifecycleState: "handoff", summary: "Existing outcome", priorHandoffStatus: "none",
+  });
+  expect(foundWithoutId).toMatchObject({ status: "incomplete", handoffStatus: "uncertain", errorCode: "handoff_id_missing", failedOperation: "memory_handoff_list" });
+
+  const persistedWithoutId = await provider.syncOutcome({
+    taskId: "task-no-persisted-id", lifecycleState: "handoff", summary: "Unknown prior outcome", priorHandoffStatus: "created",
+  });
+  expect(persistedWithoutId).toMatchObject({ status: "incomplete", handoffStatus: "uncertain", errorCode: "handoff_id_missing" });
 });
 
 test("a concurrent page edit is not overwritten and an uncertain handoff is not duplicated", async () => {

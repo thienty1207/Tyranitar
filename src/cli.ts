@@ -23,7 +23,7 @@ import { AI_MEMORY_PINNED_VERSION, ensureAiMemoryProfile, installPinnedAiMemoryR
 import { ensureGraphifyRuntime, graphifyRuntimeStatus, GRAPHIFY_PINNED_VERSION, type GraphifyRuntimeStatus } from "./setup/graphify-runtime";
 import { UV_PINNED_VERSION } from "./setup/graphify-runtime";
 import { ensureDshPlugin, type DshPluginResult } from "./setup/dsh-runtime";
-import { updateTyrant } from "./setup/release-update";
+import { refreshProjectsForUpdate, updateTyrant } from "./setup/release-update";
 import { registerInstalledProject, saveDshProfile } from "./setup/install-state";
 import { TYRANT_VERSION } from "./version";
 import { withTyrantStore } from "./state/store";
@@ -84,7 +84,7 @@ function parseArgs(args: string[], allowedFlags: Set<string>): ParsedArgs {
       positionals.push(value);
       continue;
     }
-    if (allowedFlags.has(value) && ["--all", "--execute"].includes(value)) {
+    if (allowedFlags.has(value) && ["--all", "--execute", "--include-active"].includes(value)) {
       if (flags.has(value)) throw new Error("invalid_arguments");
       flags.set(value, "true");
       continue;
@@ -100,12 +100,11 @@ function parseArgs(args: string[], allowedFlags: Set<string>): ParsedArgs {
 
 function cleanupState(parsed: ParsedArgs, dependencies: TyrantCliDependencies): number {
   if (parsed.positionals.length) throw new Error("cleanup_accepts_flags_only");
-  if (parsed.flags.has("--all") && parsed.flags.has("--older-than-days")) throw new Error("cleanup_scope_conflict");
   const all = parsed.flags.has("--all");
   const ageValue = parsed.flags.get("--older-than-days");
   const olderThanDays = ageValue === undefined ? 90 : Number(ageValue);
-  if (!all && (!Number.isInteger(olderThanDays) || olderThanDays < 1 || olderThanDays > 36_500)) throw new Error("cleanup_age_invalid");
-  const options = { ...(all ? { all: true } : { olderThanDays }) };
+  if (!Number.isInteger(olderThanDays) || olderThanDays < 1 || olderThanDays > 36_500) throw new Error("cleanup_age_invalid");
+  const options = { all, olderThanDays, includeActive: parsed.flags.has("--include-active") };
   const result = withTyrantStore((store) => parsed.flags.has("--execute") ? store.cleanup(options) : { ...store.previewCleanup(options), status: "preview" as const }, {
     projectRoot: dependencies.cwd,
     stateDirectory: dependencies.stateDirectory,
@@ -408,7 +407,7 @@ export async function runTyrantCli(args = process.argv.slice(2), dependencies: T
         "tyrant --version",
         "tyrant status",
         "tyrant doctor",
-        "tyrant cleanup [--older-than-days <days> | --all] [--execute]",
+        "tyrant cleanup [--older-than-days <days>] [--all] [--include-active] [--execute]",
       ] });
       return 0;
     }
@@ -420,7 +419,7 @@ export async function runTyrantCli(args = process.argv.slice(2), dependencies: T
     }
     const allowed = operation === "setup" ? new Set(["--name", "--dsh-profile"])
       : operation === "init" ? new Set(["--vault", "--hosts", "--dsh-profile"])
-        : operation === "cleanup" ? new Set(["--older-than-days", "--all", "--execute"])
+        : operation === "cleanup" ? new Set(["--older-than-days", "--all", "--include-active", "--execute"])
         : new Set<string>();
     const parsed = parseArgs(rest, allowed);
     if (operation === "setup") return await setupVault(parsed, dependencies);
@@ -428,6 +427,15 @@ export async function runTyrantCli(args = process.argv.slice(2), dependencies: T
     if (operation === "bootstrap") {
       if (parsed.positionals.length) throw new Error("bootstrap_accepts_flags_only");
       return await bootstrapComponents(dependencies);
+    }
+    if (operation === "refresh-projects") {
+      const env = dependencies.env ?? process.env;
+      if (env.TYRANT_INTERNAL_UPDATE !== "1" || parsed.positionals.length) throw new Error("internal_command_unavailable");
+      const tyrantRoot = resolve(dependencies.tyrantRoot ?? packageRoot());
+      const stateDirectory = dependencies.stateDirectory ?? getTyrantUserDirectory(env, process.platform);
+      const projects = await refreshProjectsForUpdate(tyrantRoot, stateDirectory, env);
+      output(dependencies, "stdout", { projects });
+      return 0;
     }
     if (operation === "update") {
       if (parsed.positionals.length) throw new Error("update_accepts_flags_only");

@@ -117,20 +117,22 @@ function Test-TyrantReleaseReceipt([string]$Root, [string]$ExpectedVersion) {
 }
 
 function Set-TyrantActiveRoot([string]$Root) {
-  $newVersion = [IO.Path]::GetFileName([IO.Path]::GetFullPath($Root))
+  $package = Get-Content -LiteralPath (Join-Path ([IO.Path]::GetFullPath($Root)) 'package.json') -Raw | ConvertFrom-Json
+  $newVersion = [string]$package.version
+  if ($newVersion -notmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') { throw 'release_package_version_mismatch' }
   Read-TyrantVersionManifest $Root $newVersion | Out-Null
   Test-TyrantReleaseReceipt $Root $newVersion
   $pointer = Join-Path $InstallRoot 'current.txt'
   $tempPointer = "$pointer.$([guid]::NewGuid().ToString('N')).tmp"
   $backupPointer = "$pointer.$([guid]::NewGuid().ToString('N')).bak"
-  [IO.File]::WriteAllText($tempPointer, ([IO.Path]::GetFullPath($Root) + [Environment]::NewLine), [Text.UTF8Encoding]::new($false))
   $hadPointer = Test-Path -LiteralPath $pointer
   if ($hadPointer) {
     $pointerItem = Get-Item -LiteralPath $pointer -Force
     if ($pointerItem.PSIsContainer -or ($pointerItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'release_active_pointer_invalid' }
     $previousRoot = (Get-Content -LiteralPath $pointer -Raw).Trim()
     if (-not $previousRoot) { throw 'release_active_pointer_invalid' }
-    $previousVersion = [IO.Path]::GetFileName([IO.Path]::GetFullPath($previousRoot))
+    $previousPackage = Get-Content -LiteralPath (Join-Path ([IO.Path]::GetFullPath($previousRoot)) 'package.json') -Raw | ConvertFrom-Json
+    $previousVersion = [string]$previousPackage.version
     try {
       Read-TyrantVersionManifest $previousRoot $previousVersion | Out-Null
       Test-TyrantReleaseReceipt $previousRoot $previousVersion
@@ -138,15 +140,14 @@ function Set-TyrantActiveRoot([string]$Root) {
     catch { throw 'release_active_pointer_invalid' }
   }
   try {
-    if ($hadPointer) { Move-Item -LiteralPath $pointer -Destination $backupPointer }
-    Move-Item -LiteralPath $tempPointer -Destination $pointer
-    if ($hadPointer) { Remove-Item -LiteralPath $backupPointer -Force }
+    [IO.File]::WriteAllText($tempPointer, ([IO.Path]::GetFullPath($Root) + [Environment]::NewLine), [Text.UTF8Encoding]::new($false))
+    if ($hadPointer) { [IO.File]::Replace($tempPointer, $pointer, $backupPointer) }
+    else { [IO.File]::Move($tempPointer, $pointer) }
   } catch {
-    if (Test-Path -LiteralPath $pointer) { Remove-Item -LiteralPath $pointer -Force -ErrorAction SilentlyContinue }
-    if ($hadPointer -and (Test-Path -LiteralPath $backupPointer)) { Move-Item -LiteralPath $backupPointer -Destination $pointer }
     Remove-Item -LiteralPath $tempPointer -Force -ErrorAction SilentlyContinue
     throw 'release_activation_failed'
   }
+  if ($hadPointer) { Remove-Item -LiteralPath $backupPointer -Force -ErrorAction SilentlyContinue }
 }
 
 function Invoke-TyrantInstall {
@@ -236,17 +237,8 @@ function Invoke-TyrantInstall {
     $env:TYRANT_STATE_DIR = $InstallRoot
     $env:TYRANT_ROOT = $versionPath
     $env:TYRANT_BUN_PATH = $bunPath
-    Push-Location $versionPath
-    try {
-      foreach ($script in @('refresh-runtime-manifest.ts', 'refresh-vendored-skills.ts')) {
-        & $bunPath run (Join-Path $versionPath "scripts\$script")
-        if ($LASTEXITCODE -ne 0) { Write-Warning "Latest upstream refresh failed for $script; installed Tyrant remains available." }
-      }
-      & $bunPath run build:integrations
-      if ($LASTEXITCODE -ne 0) { Write-Warning 'Host integration bundles could not be refreshed; installed Tyrant remains available.' }
-      & $bunPath run (Join-Path $versionPath 'src\cli.ts') bootstrap
-      if ($LASTEXITCODE -ne 0) { Write-Warning 'Provider runtime bootstrap had gaps; run tyrant bootstrap again when network access is available.' }
-    } finally { Pop-Location }
+    & $bunPath run (Join-Path $versionPath 'src\cli.ts') update
+    if ($LASTEXITCODE -ne 0) { Write-Warning 'Latest upstream refresh had gaps; run tyrant update again when network access is available.' }
     Write-Output "Installed Tyrant $($asset.version). Run tyrant setup from the vault folder, then run tyrant init from each project folder."
   } finally {
     Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue

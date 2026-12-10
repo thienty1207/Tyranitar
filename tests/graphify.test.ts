@@ -1,6 +1,6 @@
 import { afterAll, expect, test } from "bun:test";
-import { realpathSync } from "node:fs";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { existsSync, realpathSync } from "node:fs";
+import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GraphifyProvider, isGraphifyPathWithinProject, type GraphifyInvocation } from "../src/providers/graphify";
@@ -86,6 +86,52 @@ test("host-specific Graphify deadlines never exceed the configured provider time
   const result = await provider.loadContext({ summary: "Inspect the service", timeoutMs: 18_000 });
   expect(result.status).toBe("ready");
   expect(invocations.map((invocation) => invocation.timeoutMs)).toEqual([18_000, 18_000]);
+});
+
+test("Graphify reuses a fingerprint-matched graph and invalidates it after a dirty source edit", async () => {
+  const projectRoot = await createProject("fingerprint-cache");
+  const invocations: GraphifyInvocation[] = [];
+  const provider = new GraphifyProvider({
+    projectRoot, executable: "graphify-fixture",
+    runner: async (invocation) => {
+      invocations.push(invocation);
+      if (invocation.args[0] === "extract") await writeGraph(projectRoot);
+      return { exitCode: 0, stdout: invocation.args[0] === "query" ? "main.ts::entry" : "updated", stderr: "", timedOut: false };
+    },
+  });
+  const first = await provider.loadContext({ summary: "Inspect entry" });
+  const second = await provider.loadContext({ summary: "Inspect entry again" });
+  expect(first.cacheHit).toBe(false);
+  expect(second.cacheHit).toBe(true);
+  expect(invocations.map((call) => call.args[0])).toEqual(["extract", "query", "query"]);
+
+  await writeFile(join(projectRoot, "main.ts"), "export const entry = 2;\n");
+  const afterEdit = await provider.loadContext({ summary: "Inspect changed entry" });
+  expect(afterEdit.cacheHit).toBe(false);
+  expect(invocations.map((call) => call.args[0])).toEqual(["extract", "query", "query", "extract", "query"]);
+});
+
+test("separate Graphify providers serialize refreshes through a project lock", async () => {
+  const projectRoot = await createProject("cross-process-lock");
+  let extracts = 0;
+  const makeProvider = () => new GraphifyProvider({
+    projectRoot, executable: "graphify-fixture",
+    runner: async (invocation) => {
+      if (invocation.args[0] === "extract") {
+        extracts += 1;
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        await writeGraph(projectRoot);
+      }
+      return { exitCode: 0, stdout: invocation.args[0] === "query" ? "main.ts::entry" : "updated", stderr: "", timedOut: false };
+    },
+  });
+  const [first, second] = await Promise.all([
+    makeProvider().loadContext({ summary: "first" }),
+    makeProvider().loadContext({ summary: "second" }),
+  ]);
+  expect(first.status).toBe("ready");
+  expect(second.status).toBe("ready");
+  expect(extracts).toBe(1);
 });
 
 test("reports Graphify unavailable without invoking a shell or fabricating a graph result", async () => {
@@ -186,8 +232,27 @@ test("does not query when a refresh times out and distinguishes an absent graph"
 
   const result = await provider.loadContext({ summary: "Inspect the service" });
 
-  expect(result).toMatchObject({ status: "unavailable", mapStatus: "missing", errorCode: "timeout" });
+  expect(result).toMatchObject({ status: "unavailable", mapStatus: "missing", errorCode: "deadline_exceeded" });
   expect(invocations.map((invocation) => invocation.args[0])).toEqual(["extract"]);
+});
+
+test("cancellation terminates an active Graphify subprocess", async () => {
+  if (process.platform === "win32") return;
+  const projectRoot = await createProject("cancel-process");
+  const executable = join(projectRoot, "graphify-fixture");
+  const pidPath = join(projectRoot, "graphify.pid");
+  await writeFile(executable, `#!/bin/sh\nprintf '%s' "$$" > '${pidPath}'\nexec sleep 30\n`);
+  await chmod(executable, 0o700);
+  const controller = new AbortController();
+  const provider = new GraphifyProvider({ projectRoot, executable });
+  const operation = provider.loadContext({ summary: "Inspect the service", signal: controller.signal });
+  const deadline = Date.now() + 2_000;
+  while (!existsSync(pidPath) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+  expect(existsSync(pidPath)).toBe(true);
+  const pid = Number(await readFile(pidPath, "utf8"));
+  controller.abort();
+  expect(await operation).toMatchObject({ status: "unavailable", errorCode: "deadline_exceeded" });
+  expect(() => process.kill(pid, 0)).toThrow();
 });
 
 test("keeps Graphify output paths inside the selected project boundary", async () => {
@@ -243,7 +308,7 @@ test("serializes refresh and query passes for concurrent tasks in one project", 
   ]);
 
   expect(maximumActiveCalls).toBe(1);
-  expect(invocations).toEqual(["extract", "query", "extract", "query"]);
+  expect(invocations).toEqual(["extract", "query", "query"]);
   expect(results.every((result) => result.status === "ready")).toBe(true);
 });
 

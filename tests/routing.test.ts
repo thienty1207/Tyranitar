@@ -301,3 +301,32 @@ test("full audit request does not block user-directed work", () => {
   expect(route.safe_work_allowed).toContain("security_source_review");
   expect(route.code_change_gate).toMatchObject({ status: "ready", provider_ids: [] });
 });
+
+test("routing applies code-change, frontend, review, and audit intent within clauses", () => {
+  const cases = [
+    { prompt: "Fix the backend authentication bug; do not change the frontend.", expected: ["matt-diagnosing-bugs", "matt-tdd", "matt-code-review"] },
+    { prompt: "Review this API code. Do not edit any files.", expected: ["matt-code-review"] },
+    { prompt: "Do not modify the README. Implement the API endpoint.", expected: ["matt-tdd", "matt-code-review"] },
+    { prompt: "Chỉ giải thích lỗi này, không sửa code.", expected: [] },
+    { prompt: "Sửa lỗi backend, không đụng giao diện.", expected: ["matt-diagnosing-bugs", "matt-tdd", "matt-code-review"] },
+    { prompt: "Audit this repository for security vulnerabilities; read-only.", expected: ["security-audit"] },
+    { prompt: "Is this API authentication design safe?", expected: ["security-audit"] },
+    { prompt: "Implement a new responsive React dashboard.", expected: ["matt-tdd", "design-taste-frontend", "matt-code-review"] },
+    { prompt: "Use native ask-matt to choose a workflow.", expected: ["matt-ask-matt"] },
+    { prompt: "Hello, what can you do?", expected: [] },
+  ];
+
+  for (const item of cases) {
+    const route = routeTask(item.prompt, { aiMemoryReady: true, graphifyReady: true, graphifyMapStatus: "current" });
+    expect(route.specialists.map((skill) => skill.skill_id)).toEqual(item.expected);
+    if (item.prompt.startsWith("Is this API")) {
+      expect(route.specialists.find((skill) => skill.skill_id === "security-audit")).toMatchObject({ required: false, mode: "guidance" });
+    }
+    if (item.prompt.startsWith("Audit this repository")) {
+      expect(route.specialists.find((skill) => skill.skill_id === "security-audit")).toMatchObject({ required: true, mode: "full_audit" });
+    }
+    if (item.prompt.startsWith("Implement a new responsive")) {
+      expect(route.specialists.find((skill) => skill.skill_id === "matt-code-review")?.phase).toBe("post_implementation");
+    }
+  }
+});

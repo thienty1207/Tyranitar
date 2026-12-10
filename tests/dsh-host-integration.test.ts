@@ -36,7 +36,7 @@ test("DSH bundle registers and serves Tyrant tools in each real agent scope", as
     expect(created).toBeDefined();
     await created?.({ agent });
 
-    expect(definitions.size).toBe(36);
+    expect(definitions.size).toBe(37);
     expect(definitions.has("tyrant_prepare_task")).toBe(true);
     expect(definitions.has("tyrant_list_skills")).toBe(true);
 

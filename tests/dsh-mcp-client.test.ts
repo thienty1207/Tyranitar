@@ -96,7 +96,8 @@ test("DSH connects to Tyrant through a Bun stdio process and discovers real tool
     const { tools } = await client.listTools();
     expect(tools.map((tool) => tool.name)).toContain("tyrant_prepare_task");
     expect(tools.map((tool) => tool.name)).toContain("tyrant_list_skills");
-    expect(tools).toHaveLength(36);
+    expect(tools).toHaveLength(37);
+    expect(tools.map((tool) => tool.name)).toContain("tyrant_resolve_memory_handoff");
   } finally {
     await client.close();
     await rm(workspace, { recursive: true, force: true });

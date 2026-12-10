@@ -8,12 +8,15 @@ import { redactSensitiveText, redactTextArray } from "./redaction";
 export type TaskStatus = "active" | "blocked" | "completed" | "handoff";
 export type TaskLifecycleState = "new" | "planned" | "in_progress" | "verifying" | "blocked" | "handoff" | "completed";
 const MAX_TASKS_PER_PROJECT = 250;
-const MAX_STORED_MUTATIONS = 1_000;
+const MAX_STORED_MUTATIONS_PER_PROJECT = 1_000;
+const MAX_STORED_MUTATIONS_GLOBAL = 20_000;
+const DEFAULT_REPLAY_RETENTION_DAYS = 7;
 const MAX_STATE_BYTES = 64 * 1024 * 1024;
+const DAY_MS = 86_400_000;
 
 export class TyrantError extends Error {
   constructor(
-    readonly code: "NOT_FOUND" | "REQUEST_CONFLICT" | "INVALID_STATE" | "STATE_QUOTA_REACHED",
+    readonly code: "NOT_FOUND" | "REQUEST_CONFLICT" | "INVALID_STATE" | "STATE_QUOTA_REACHED" | "OPERATION_PENDING" | "OPERATION_EXPIRED",
     message: string,
   ) {
     super(message);
@@ -79,18 +82,20 @@ function canonicalJson(value: unknown): string {
   return JSON.stringify(value);
 }
 
-function now(): string {
-  return new Date().toISOString();
-}
-
 export class TyrantStore {
   readonly projectId: string;
   readonly projectRoot: string;
   private readonly db: Database;
+  private readonly clock: () => Date;
+  private readonly replayRetentionDays: number;
 
-  constructor(options: { projectRoot?: string; stateDirectory?: string } = {}) {
+  constructor(options: { projectRoot?: string; stateDirectory?: string; clock?: () => Date; replayRetentionDays?: number } = {}) {
     this.projectRoot = canonicalProjectRoot(options.projectRoot);
     this.projectId = projectId(this.projectRoot);
+    this.clock = options.clock ?? (() => new Date());
+    const configuredRetention = options.replayRetentionDays ?? Number(process.env.TYRANT_REPLAY_RETENTION_DAYS);
+    this.replayRetentionDays = Number.isInteger(configuredRetention) && configuredRetention >= 1 && configuredRetention <= 365
+      ? configuredRetention : DEFAULT_REPLAY_RETENTION_DAYS;
     const directory = stateDirectory(options.stateDirectory);
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     const dbPath = join(directory, "tyrant.sqlite3");
@@ -178,9 +183,31 @@ export class TyrantStore {
         payload_hash TEXT NOT NULL,
         response_json TEXT NOT NULL,
         created_at TEXT NOT NULL,
+        project_id TEXT NOT NULL DEFAULT '',
+        task_id TEXT,
         PRIMARY KEY (scope, request_id)
       );
+      CREATE TABLE IF NOT EXISTS provider_operations (
+        operation_kind TEXT NOT NULL,
+        operation_scope TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        request_key TEXT NOT NULL,
+        payload_hash TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('pending','completed')),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY(operation_kind, operation_scope, project_id, request_key)
+      );
     `);
+    const idempotencyColumns = this.db.query<{ name: string }, []>("PRAGMA table_info(idempotency)").all();
+    if (!idempotencyColumns.some((column) => column.name === "project_id")) {
+      this.db.exec("ALTER TABLE idempotency ADD COLUMN project_id TEXT NOT NULL DEFAULT '';");
+    }
+    if (!idempotencyColumns.some((column) => column.name === "task_id")) {
+      this.db.exec("ALTER TABLE idempotency ADD COLUMN task_id TEXT;");
+    }
+    this.migrateReplayOwnership();
+    this.db.exec("CREATE INDEX IF NOT EXISTS idempotency_project_created ON idempotency(project_id, created_at); CREATE INDEX IF NOT EXISTS idempotency_task ON idempotency(task_id);");
     let taskColumns = this.db.query<{ name: string }, []>("PRAGMA table_info(tasks)").all();
     if (!taskColumns.some((column) => column.name === "lifecycle_state")) {
       this.db.exec("ALTER TABLE tasks ADD COLUMN lifecycle_state TEXT NOT NULL DEFAULT 'new';");
@@ -237,34 +264,109 @@ export class TyrantStore {
     this.db.close();
   }
 
-  previewCleanup(options: { olderThanDays?: number; all?: boolean; now?: Date } = {}) {
+  private timestamp(): string {
+    return this.clock().toISOString();
+  }
+
+  private migrateReplayOwnership(): void {
+    const rows = this.db.query<{ scope: string; request_id: string; response_json: string; project_id: string; task_id: string | null }, []>(
+      "SELECT scope, request_id, response_json, project_id, task_id FROM idempotency WHERE project_id = '' OR task_id IS NULL",
+    ).all();
+    const update = this.db.query("UPDATE idempotency SET project_id = ?, task_id = ? WHERE scope = ? AND request_id = ?");
+    for (const row of rows) {
+      let taskId = row.task_id ?? undefined;
+      try {
+        const response = JSON.parse(row.response_json) as Record<string, unknown>;
+        const task = response && typeof response.task === "object" && response.task !== null
+          ? response.task as Record<string, unknown> : undefined;
+        const event = response && typeof response.event === "object" && response.event !== null
+          ? response.event as Record<string, unknown> : undefined;
+        const candidate = task?.id ?? response.task_id ?? event?.task_id;
+        if (typeof candidate === "string" && candidate) taskId = candidate;
+      } catch {
+        // Preserve legacy replay responses even if an old row is malformed; the TTL can reclaim it.
+      }
+      if (!taskId) {
+        const scopedTask = this.db.query<{ project_id: string }, [string]>("SELECT project_id FROM tasks WHERE id = ?").get(row.scope);
+        if (scopedTask) taskId = row.scope;
+      }
+      const task = taskId
+        ? this.db.query<{ project_id: string }, [string]>("SELECT project_id FROM tasks WHERE id = ?").get(taskId)
+        : undefined;
+      const projectIdValue = row.project_id || task?.project_id || (/^[a-f0-9]{64}$/i.test(row.scope) ? row.scope : "__legacy_orphan__");
+      update.run(projectIdValue, taskId ?? null, row.scope, row.request_id);
+    }
+  }
+
+  private cleanupInputs(options: { olderThanDays?: number; all?: boolean; includeActive?: boolean; now?: Date }) {
     const all = options.all === true;
     const days = options.olderThanDays ?? 90;
-    if (!all && (!Number.isInteger(days) || days < 1 || days > 36_500)) throw new TyrantError("INVALID_STATE", "Cleanup age must be between 1 and 36500 days.");
-    const cutoff = all ? null : new Date((options.now ?? new Date()).getTime() - days * 86_400_000).toISOString();
-    const taskRows = all
-      ? this.db.query<{ id: string }, []>("SELECT id FROM tasks ORDER BY updated_at").all()
-      : this.db.query<{ id: string }, [string, string]>("SELECT id FROM tasks WHERE project_id = ? AND updated_at < ? ORDER BY updated_at").all(this.projectId, cutoff!);
+    if (!Number.isInteger(days) || days < 1 || days > 36_500) {
+      throw new TyrantError("INVALID_STATE", "Cleanup age must be between 1 and 36500 days.");
+    }
+    const current = options.now ?? this.clock();
+    return {
+      all,
+      days,
+      includeActive: options.includeActive === true,
+      current,
+      cutoff: new Date(current.getTime() - days * DAY_MS).toISOString(),
+      replayCutoff: new Date(current.getTime() - this.replayRetentionDays * DAY_MS).toISOString(),
+    };
+  }
+
+  private selectCleanupTasks(input: ReturnType<TyrantStore["cleanupInputs"]>) {
+    const predicate = `t.updated_at < ? AND (
+      (t.lifecycle_state = 'completed' AND t.memory_sync_status = 'synced')
+      OR (? = 1 AND t.lifecycle_state IN ('new','planned','in_progress','verifying','blocked') AND t.finished_at IS NULL)
+    )`;
+    const sql = input.all
+      ? `SELECT t.id, t.project_id FROM tasks t WHERE ${predicate} ORDER BY t.updated_at`
+      : `SELECT t.id, t.project_id FROM tasks t WHERE t.project_id = ? AND ${predicate} ORDER BY t.updated_at`;
+    return input.all
+      ? this.db.query<{ id: string; project_id: string }, [string, number]>(sql).all(input.cutoff, input.includeActive ? 1 : 0)
+      : this.db.query<{ id: string; project_id: string }, [string, string, number]>(sql).all(this.projectId, input.cutoff, input.includeActive ? 1 : 0);
+  }
+
+  private cleanupPreview(options: { olderThanDays?: number; all?: boolean; includeActive?: boolean; now?: Date }, input = this.cleanupInputs(options)) {
+    const taskRows = this.selectCleanupTasks(input);
     const taskIds = taskRows.map((row) => row.id);
     let eventCount = 0;
     let evidenceCount = 0;
-    if (taskIds.length) {
-      for (const taskId of taskIds) {
-        eventCount += this.db.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM events WHERE task_id = ?").get(taskId)?.count ?? 0;
-        evidenceCount += this.db.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM evidence WHERE task_id = ?").get(taskId)?.count ?? 0;
-      }
+    for (const taskId of taskIds) {
+      eventCount += this.db.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM events WHERE task_id = ?").get(taskId)?.count ?? 0;
+      evidenceCount += this.db.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM evidence WHERE task_id = ?").get(taskId)?.count ?? 0;
     }
-    let replayCount = all
-      ? this.db.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM idempotency").get()?.count ?? 0
-      : this.db.query<{ count: number }, [string, string]>("SELECT COUNT(*) AS count FROM idempotency WHERE scope = ? AND created_at < ?").get(this.projectId, cutoff!)?.count ?? 0;
-    if (!all && taskIds.length) {
-      for (const taskId of taskIds) replayCount += this.db.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM idempotency WHERE scope = ?").get(taskId)?.count ?? 0;
-    }
+    const projectFilter = input.all ? "" : "i.project_id = ? AND ";
+    const eligibleTaskPredicate = `t.updated_at < ? AND (
+      (t.lifecycle_state = 'completed' AND t.memory_sync_status = 'synced')
+      OR (? = 1 AND t.lifecycle_state IN ('new','planned','in_progress','verifying','blocked') AND t.finished_at IS NULL)
+    )`;
+    const expiredReplayPredicate = `i.created_at < ? AND (i.task_id IS NULL OR NOT EXISTS (
+      SELECT 1 FROM tasks t WHERE t.id = i.task_id AND (
+        t.lifecycle_state NOT IN ('completed','handoff') OR t.memory_sync_status != 'synced'
+        OR (t.lifecycle_state = 'handoff' AND NOT EXISTS (
+          SELECT 1 FROM events e WHERE e.task_id = t.id AND e.event_type = 'memory_handoff_claimed'
+        ))
+      )
+    ))`;
+    const replayCountSql = `SELECT COUNT(*) AS count FROM idempotency i WHERE ${projectFilter}(
+      EXISTS (SELECT 1 FROM tasks t WHERE t.id = i.task_id AND ${eligibleTaskPredicate})
+      OR (${expiredReplayPredicate})
+    )`;
+    const replayCount = input.all
+      ? this.db.query<{ count: number }, [string, number, string]>(replayCountSql)
+        .get(input.cutoff, input.includeActive ? 1 : 0, input.replayCutoff)?.count ?? 0
+      : this.db.query<{ count: number }, [string, string, number, string]>(replayCountSql)
+        .get(this.projectId, input.cutoff, input.includeActive ? 1 : 0, input.replayCutoff)?.count ?? 0;
     return {
       project_root: this.projectRoot,
-      scope: all ? "all_projects" as const : "current_project" as const,
-      older_than_days: all ? null : days,
-      cutoff,
+      scope: input.all ? "all_projects" as const : "current_project" as const,
+      older_than_days: input.days,
+      include_active: input.includeActive,
+      cutoff: input.cutoff,
+      replay_retention_days: this.replayRetentionDays,
+      replay_cutoff: input.replayCutoff,
       tasks: taskIds.length,
       events: eventCount,
       evidence: evidenceCount,
@@ -273,21 +375,76 @@ export class TyrantStore {
     };
   }
 
-  cleanup(options: { olderThanDays?: number; all?: boolean; now?: Date } = {}) {
-    const preview = this.previewCleanup(options);
+  previewCleanup(options: { olderThanDays?: number; all?: boolean; includeActive?: boolean; now?: Date } = {}) {
+    return this.cleanupPreview(options);
+  }
+
+  cleanup(options: { olderThanDays?: number; all?: boolean; includeActive?: boolean; now?: Date } = {}) {
     const transaction = this.db.transaction(() => {
-      if (options.all === true) {
-        this.db.exec("DELETE FROM idempotency; DELETE FROM tasks;");
-      } else if (preview.task_ids.length) {
-        this.db.query("DELETE FROM idempotency WHERE scope = ? AND created_at < ?").run(this.projectId, preview.cutoff);
-        for (const taskId of preview.task_ids) {
-          this.db.query("DELETE FROM idempotency WHERE scope = ?").run(taskId);
-          this.db.query("DELETE FROM tasks WHERE id = ? AND project_id = ?").run(taskId, this.projectId);
+      const input = this.cleanupInputs(options);
+      const preview = this.cleanupPreview(options, input);
+      const deletedTaskIds: string[] = [];
+      const deletedProjects = new Map<string, string>();
+      let eventCount = 0;
+      let evidenceCount = 0;
+      const deleteTaskAll = this.db.query<{ id: string }, [string, string, number]>(`DELETE FROM tasks WHERE id = ? AND updated_at < ? AND (
+            (lifecycle_state = 'completed' AND memory_sync_status = 'synced')
+            OR (? = 1 AND lifecycle_state IN ('new','planned','in_progress','verifying','blocked') AND finished_at IS NULL)
+          ) RETURNING id`);
+      const deleteTaskCurrentProject = this.db.query<{ id: string }, [string, string, string, number]>(`DELETE FROM tasks WHERE id = ? AND project_id = ? AND updated_at < ? AND (
+            (lifecycle_state = 'completed' AND memory_sync_status = 'synced')
+            OR (? = 1 AND lifecycle_state IN ('new','planned','in_progress','verifying','blocked') AND finished_at IS NULL)
+          ) RETURNING id`);
+      for (const row of this.selectCleanupTasks(input)) {
+        const taskEvents = this.db.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM events WHERE task_id = ?").get(row.id)?.count ?? 0;
+        const taskEvidence = this.db.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM evidence WHERE task_id = ?").get(row.id)?.count ?? 0;
+        const removed = input.all
+          ? deleteTaskAll.get(row.id, input.cutoff, input.includeActive ? 1 : 0)
+          : deleteTaskCurrentProject.get(row.id, this.projectId, input.cutoff, input.includeActive ? 1 : 0);
+        if (removed) {
+          deletedTaskIds.push(removed.id);
+          deletedProjects.set(removed.id, row.project_id);
+          eventCount += taskEvents;
+          evidenceCount += taskEvidence;
         }
       }
+      let replayCount = 0;
+      for (const taskId of deletedTaskIds) {
+        const removed = this.db.query("DELETE FROM idempotency WHERE project_id = ? AND task_id = ?").run(
+          deletedProjects.get(taskId) ?? this.projectId,
+          taskId,
+        );
+        replayCount += removed.changes;
+      }
+      const expiredReplayDelete = input.all
+        ? this.db.query(`DELETE FROM idempotency WHERE created_at < ? AND (task_id IS NULL OR NOT EXISTS (
+            SELECT 1 FROM tasks t WHERE t.id = idempotency.task_id AND (
+              t.lifecycle_state NOT IN ('completed','handoff') OR t.memory_sync_status != 'synced'
+              OR (t.lifecycle_state = 'handoff' AND NOT EXISTS (
+                SELECT 1 FROM events e WHERE e.task_id = t.id AND e.event_type = 'memory_handoff_claimed'
+              ))
+            )
+          ))`).run(input.replayCutoff)
+        : this.db.query(`DELETE FROM idempotency WHERE project_id = ? AND created_at < ? AND (task_id IS NULL OR NOT EXISTS (
+            SELECT 1 FROM tasks t WHERE t.id = idempotency.task_id AND (
+              t.lifecycle_state NOT IN ('completed','handoff') OR t.memory_sync_status != 'synced'
+              OR (t.lifecycle_state = 'handoff' AND NOT EXISTS (
+                SELECT 1 FROM events e WHERE e.task_id = t.id AND e.event_type = 'memory_handoff_claimed'
+              ))
+            )
+          ))`).run(this.projectId, input.replayCutoff);
+      replayCount += expiredReplayDelete.changes;
+      return {
+        ...preview,
+        tasks: deletedTaskIds.length,
+        task_ids: deletedTaskIds,
+        events: eventCount,
+        evidence: evidenceCount,
+        replay_records: replayCount,
+        status: "cleaned" as const,
+      };
     });
-    transaction();
-    return { ...preview, status: "cleaned" as const };
+    return transaction.immediate();
   }
 
   private ensureTask(taskId: string): StoredTask {
@@ -321,14 +478,35 @@ export class TyrantStore {
     return rows.map(({ id }) => this.getTask(id));
   }
 
+  recordMemoryHandoffClaimIntent(input: { source_task_id: string; handoff_id?: string; host_id?: string; session_id?: string }): boolean {
+    const transaction = this.db.transaction(() => {
+      const source = this.ensureTask(input.source_task_id);
+      if (source.lifecycle_state !== "handoff" || source.memory_handoff_id !== (input.handoff_id ?? null)) return false;
+      const latestClaimEvent = this.db.query<{ event_type: string }, [string]>(
+        "SELECT event_type FROM events WHERE task_id = ? AND event_type IN ('memory_handoff_claim_started','memory_handoff_claim_unclaimed','memory_handoff_claimed') ORDER BY rowid DESC LIMIT 1",
+      ).get(input.source_task_id)?.event_type;
+      if (latestClaimEvent && latestClaimEvent !== "memory_handoff_claim_unclaimed") return false;
+      this.insertEvent({
+        task_id: input.source_task_id, event_type: "memory_handoff_claim_started",
+        summary: "Recorded a local intent before attempting the external ai-memory handoff claim; outcome may require reconciliation.",
+        outcome: "uncertain",
+        evidence_refs: input.handoff_id ? [`ai-memory:handoff:${input.handoff_id}`] : [],
+        actor: "tyrant", host_id: input.host_id, session_id: input.session_id,
+      });
+      return true;
+    });
+    return transaction.immediate();
+  }
+
   recordMemoryHandoffClaim(input: { source_task_id: string; receiver_task_id: string; handoff_id?: string; host_id?: string; session_id?: string }) {
     const transaction = this.db.transaction(() => {
-      this.ensureTask(input.source_task_id);
+      const source = this.ensureTask(input.source_task_id);
       this.ensureTask(input.receiver_task_id);
-      const alreadyClaimed = this.db.query<{ count: number }, [string]>(
-        "SELECT COUNT(*) AS count FROM events WHERE task_id = ? AND event_type = 'memory_handoff_claimed'",
-      ).get(input.source_task_id)?.count ?? 0;
-      if (alreadyClaimed > 0) return false;
+      const latestClaimEvent = this.db.query<{ event_type: string }, [string]>(
+        "SELECT event_type FROM events WHERE task_id = ? AND event_type IN ('memory_handoff_claim_started','memory_handoff_claim_unclaimed','memory_handoff_claimed') ORDER BY rowid DESC LIMIT 1",
+      ).get(input.source_task_id)?.event_type;
+      if (source.lifecycle_state !== "handoff" || latestClaimEvent !== "memory_handoff_claim_started") return false;
+      if (source.memory_handoff_id !== (input.handoff_id ?? null)) return false;
       this.insertEvent({
         task_id: input.source_task_id, event_type: "memory_handoff_claimed",
         summary: "Claimed the prior ai-memory handoff for a new host task.", outcome: "success",
@@ -339,7 +517,64 @@ export class TyrantStore {
       });
       return true;
     });
-    return transaction();
+    return transaction.immediate();
+  }
+
+  resolveMemoryHandoff(input: {
+    source_task_id: string; handoff_id: string; request_id: string;
+    resolution: "claim_confirmed" | "claim_not_consumed"; receiver_task_id?: string;
+    summary: string; evidence_ref: string; actor?: string; host_id?: string; session_id?: string;
+  }) {
+    const safe = {
+      ...input,
+      summary: redactSensitiveText(input.summary),
+      evidence_ref: redactSensitiveText(input.evidence_ref),
+    };
+    const transaction = this.db.transaction(() => {
+      const source = this.ensureTask(input.source_task_id);
+      const replayed = this.replay<Record<string, unknown>>(input.source_task_id, input.request_id, input);
+      if (replayed) return replayed;
+      if (source.lifecycle_state !== "handoff" || source.memory_handoff_id !== input.handoff_id) {
+        throw new TyrantError("INVALID_STATE", "The handoff ID does not match the current handoff for this task.");
+      }
+      const latestClaimEvent = this.db.query<{ event_type: string }, [string]>(
+        "SELECT event_type FROM events WHERE task_id = ? AND event_type IN ('memory_handoff_claim_started','memory_handoff_claim_unclaimed','memory_handoff_claimed') ORDER BY rowid DESC LIMIT 1",
+      ).get(input.source_task_id)?.event_type;
+      if (latestClaimEvent !== "memory_handoff_claim_started") {
+        throw new TyrantError("INVALID_STATE", "There is no unresolved AI-Memory claim attempt to reconcile.");
+      }
+
+      let event;
+      if (input.resolution === "claim_confirmed") {
+        if (!input.receiver_task_id) throw new TyrantError("INVALID_STATE", "A confirmed claim must identify its receiver task.");
+        if (input.receiver_task_id === input.source_task_id) throw new TyrantError("INVALID_STATE", "A handoff cannot be received by its source task.");
+        this.ensureTask(input.receiver_task_id);
+        event = this.insertEvent({
+          task_id: input.source_task_id,
+          event_type: "memory_handoff_claimed",
+          summary: `Explicitly reconciled an AI-Memory handoff claim: ${safe.summary}`,
+          outcome: "success",
+          evidence_refs: [`ai-memory:handoff:${input.handoff_id}`, safe.evidence_ref, `tyrant-task:${input.receiver_task_id}`],
+          artifact_refs: [], actor: input.actor, host_id: input.host_id, session_id: input.session_id,
+        });
+      } else {
+        if (input.receiver_task_id) throw new TyrantError("INVALID_STATE", "An unconsumed handoff cannot have a receiver task.");
+        event = this.insertEvent({
+          task_id: input.source_task_id,
+          event_type: "memory_handoff_claim_unclaimed",
+          summary: `Provider state check found the AI-Memory handoff unconsumed: ${safe.summary}`,
+          outcome: "success",
+          evidence_refs: [`ai-memory:handoff:${input.handoff_id}`, safe.evidence_ref],
+          artifact_refs: [], actor: input.actor, host_id: input.host_id, session_id: input.session_id,
+        });
+      }
+      this.db.query("UPDATE tasks SET updated_at = ? WHERE id = ? AND project_id = ?")
+        .run(event.created_at, input.source_task_id, this.projectId);
+      const result = { schema_version: 1, resolution: input.resolution, source_task_id: input.source_task_id, handoff_id: input.handoff_id, ...(input.receiver_task_id ? { receiver_task_id: input.receiver_task_id } : {}), event };
+      this.saveReplay(input.source_task_id, input.request_id, input, result);
+      return result;
+    });
+    return transaction.immediate();
   }
 
   getTaskForSession(hostId: string, sessionId: string) {
@@ -360,15 +595,93 @@ export class TyrantStore {
     return JSON.parse(row.response_json) as T;
   }
 
+  lookupPreparedReplay<T>(requestId: string, payload: unknown): T | undefined {
+    return this.replay<T>(this.projectId, requestId, payload);
+  }
+
+  lookupFinishReplay<T>(taskId: string, requestId: string, payload: unknown): T | undefined {
+    return this.replay<T>(taskId, requestId, payload);
+  }
+
+  private reserveOperationInTransaction(kind: "prepare" | "finish" | "sync_memory", scope: string, requestId: string, payload: unknown): "reserved" | "completed" {
+    const requestKey = this.requestKey(requestId);
+    const payloadHash = createHash("sha256").update(canonicalJson(payload)).digest("hex");
+    const current = this.db.query<{ payload_hash: string; status: "pending" | "completed" }, [string, string, string, string]>(
+      "SELECT payload_hash, status FROM provider_operations WHERE operation_kind = ? AND operation_scope = ? AND project_id = ? AND request_key = ?",
+    ).get(kind, scope, this.projectId, requestKey);
+    if (current) {
+      if (current.payload_hash !== payloadHash) {
+        throw new TyrantError("REQUEST_CONFLICT", "This request_id was already used with different data.");
+      }
+      if (current.status === "completed") return "completed";
+      throw new TyrantError("OPERATION_PENDING", "This request is already in progress or its provider outcome is uncertain. Inspect the existing task and provider state before starting a new request.");
+    }
+    const timestamp = this.timestamp();
+    this.db.query(
+      "INSERT INTO provider_operations(operation_kind, operation_scope, project_id, request_key, payload_hash, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)",
+    ).run(kind, scope, this.projectId, requestKey, payloadHash, timestamp, timestamp);
+    return "reserved";
+  }
+
+  /** Durably reserves a prepare request before any provider call can mutate external state. */
+  reservePreparedRequest(requestId: string, payload: unknown): "reserved" {
+    const transaction = this.db.transaction(() => {
+      const status = this.reserveOperationInTransaction("prepare", this.projectId, requestId, payload);
+      if (status === "completed") {
+        throw new TyrantError("OPERATION_EXPIRED", "This request was already completed, but its replay response expired. Use the existing task state or a new request_id for a deliberate refresh.");
+      }
+      return status;
+    });
+    return transaction.immediate();
+  }
+
+  reserveSyncMemoryRequest(taskId: string, requestId: string, payload: unknown): "reserved" | "completed" {
+    const transaction = this.db.transaction(() => this.reserveOperationInTransaction("sync_memory", taskId, requestId, payload));
+    return transaction.immediate();
+  }
+
+  completeProviderOperation(kind: "prepare" | "finish" | "sync_memory", scope: string, requestId: string, payload: unknown): void {
+    const payloadHash = createHash("sha256").update(canonicalJson(payload)).digest("hex");
+    this.db.query(
+      "UPDATE provider_operations SET status = 'completed', updated_at = ? WHERE operation_kind = ? AND operation_scope = ? AND project_id = ? AND request_key = ? AND payload_hash = ? AND status = 'pending'",
+    ).run(this.timestamp(), kind, scope, this.projectId, this.requestKey(requestId), payloadHash);
+  }
+
+  private reserveFinishOperation(requestId: string, taskId: string, payload: unknown): void {
+    const status = this.reserveOperationInTransaction("finish", taskId, requestId, payload);
+    if (status === "completed") {
+      throw new TyrantError("OPERATION_EXPIRED", "This finish request was already synchronized; use tyrant_sync_memory with a new request_id for a deliberate retry.");
+    }
+  }
+
   private saveReplay(scope: string, requestId: string, payload: unknown, response: unknown): void {
-    const row = this.db.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM idempotency").get();
-    if ((row?.count ?? 0) >= MAX_STORED_MUTATIONS) {
-      throw new TyrantError("STATE_QUOTA_REACHED", "Tyrant local state reached its write limit; archive or remove old state before continuing.");
+    const timestamp = this.timestamp();
+    const cutoff = new Date(this.clock().getTime() - this.replayRetentionDays * DAY_MS).toISOString();
+    this.db.query(`DELETE FROM idempotency WHERE created_at < ? AND (task_id IS NULL OR NOT EXISTS (
+      SELECT 1 FROM tasks t WHERE t.id = idempotency.task_id AND (
+        t.lifecycle_state NOT IN ('completed','handoff') OR t.memory_sync_status != 'synced'
+        OR (t.lifecycle_state = 'handoff' AND NOT EXISTS (
+          SELECT 1 FROM events e WHERE e.task_id = t.id AND e.event_type = 'memory_handoff_claimed'
+        ))
+      )
+    ))`).run(cutoff);
+    const projectRows = this.db.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM idempotency WHERE project_id = ?").get(this.projectId)?.count ?? 0;
+    const globalRows = this.db.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM idempotency").get()?.count ?? 0;
+    if (projectRows >= MAX_STORED_MUTATIONS_PER_PROJECT || globalRows >= MAX_STORED_MUTATIONS_GLOBAL) {
+      throw new TyrantError("STATE_QUOTA_REACHED", "Tyrant's safe replay window is full; recent retry records and active work were kept. Run tyrant cleanup or retry after the replay retention window.");
     }
     const hash = createHash("sha256").update(canonicalJson(payload)).digest("hex");
+    const taskCandidate = scope === this.projectId ? undefined : scope;
+    const responseRecord = response && typeof response === "object" ? response as Record<string, any> : undefined;
+    const responseTaskId = responseRecord?.task?.id ?? responseRecord?.task_id ?? responseRecord?.event?.task_id;
+    const taskId = typeof responseTaskId === "string" && responseTaskId
+      ? responseTaskId
+      : taskCandidate && this.db.query<{ id: string }, [string, string]>("SELECT id FROM tasks WHERE id = ? AND project_id = ?").get(taskCandidate, this.projectId)?.id
+        ? taskCandidate
+        : null;
     this.db.query(
-      "INSERT INTO idempotency(scope, request_id, payload_hash, response_json, created_at) VALUES (?, ?, ?, ?, ?)",
-    ).run(scope, this.requestKey(requestId), hash, JSON.stringify(response), now());
+      "INSERT INTO idempotency(scope, request_id, payload_hash, response_json, created_at, project_id, task_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    ).run(scope, this.requestKey(requestId), hash, JSON.stringify(response), timestamp, this.projectId, taskId);
   }
 
   private requestKey(requestId: string): string {
@@ -387,7 +700,7 @@ export class TyrantStore {
       evidence_refs: redactTextArray(input.evidence_refs ?? []), artifact_refs: redactTextArray(input.artifact_refs ?? []),
       actor: input.actor ? redactSensitiveText(input.actor) : null, host_id: input.host_id ? redactSensitiveText(input.host_id) : null,
       session_id: input.session_id ? redactSensitiveText(input.session_id) : null,
-      previous_state: input.previous_state ?? null, new_state: input.new_state ?? null, created_at: now(),
+      previous_state: input.previous_state ?? null, new_state: input.new_state ?? null, created_at: this.timestamp(),
     };
     this.db.query(
       "INSERT INTO events(id,task_id,event_type,summary,skill_id,outcome,next_action,evidence_refs_json,artifact_refs_json,actor,host_id,session_id,previous_state,new_state,metadata_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -399,7 +712,7 @@ export class TyrantStore {
 
   private insertGraphifyContextEvent(
     taskId: string,
-    status: "ready" | "incomplete" | "unavailable",
+    status: "ready" | "incomplete" | "unavailable" | "not_required",
     mapStatus: "current" | "stale" | "missing" | "unsafe",
     references: string[],
     errorCode?: string,
@@ -411,8 +724,10 @@ export class TyrantStore {
       event_type: "graphify_context_loaded",
       summary: status === "ready"
         ? "Loaded a current Graphify map and bounded query; verify important claims against source."
-        : `Graphify context is ${status}; map is ${mapStatus}${errorCode ? ` (${errorCode})` : ""}.`,
-      outcome: status === "ready" ? "success" : status === "incomplete" ? "incomplete" : "blocked",
+        : status === "not_required"
+          ? "Skipped Graphify because this task did not require current code context."
+          : `Graphify context is ${status}; map is ${mapStatus}${errorCode ? ` (${errorCode})` : ""}.`,
+      outcome: status === "ready" ? "success" : status === "not_required" ? "not_applicable" : status === "incomplete" ? "incomplete" : "blocked",
       evidence_refs: references,
       actor: "tyrant",
       host_id: hostId,
@@ -479,7 +794,7 @@ export class TyrantStore {
     task: string; request_id: string; task_id?: string; resume_session?: boolean; route: unknown; blockers: unknown[]; host_id?: string; session_id?: string;
     idempotency_input?: unknown;
     ai_memory_status?: "ready" | "incomplete" | "unavailable"; ai_memory_refs?: string[]; ai_memory_error_code?: string;
-    graphify_status?: "ready" | "incomplete" | "unavailable"; graphify_map_status?: "current" | "stale" | "missing" | "unsafe";
+    graphify_status?: "ready" | "incomplete" | "unavailable" | "not_required"; graphify_map_status?: "current" | "stale" | "missing" | "unsafe";
     graphify_refs?: string[]; graphify_error_code?: string;
   }) {
     const safeTask = redactSensitiveText(input.task);
@@ -497,7 +812,7 @@ export class TyrantStore {
         const graphifyMapStatus = input.graphify_map_status ?? "missing";
         const graphifyRefs = redactTextArray(input.graphify_refs ?? []).slice(0, 10);
         this.db.query("UPDATE tasks SET ai_memory_status = ?, memory_error_code = ?, graphify_status = ?, graphify_map_status = ?, graphify_refs_json = ?, graphify_error_code = ?, route_json = ?, blockers_json = ?, updated_at = ? WHERE id = ? AND project_id = ?")
-          .run(memoryStatus, input.ai_memory_error_code ?? null, graphifyStatus, graphifyMapStatus, JSON.stringify(graphifyRefs), input.graphify_error_code ?? null, JSON.stringify(input.route), JSON.stringify(input.blockers), now(), existing.id, this.projectId);
+          .run(memoryStatus, input.ai_memory_error_code ?? null, graphifyStatus, graphifyMapStatus, JSON.stringify(graphifyRefs), input.graphify_error_code ?? null, JSON.stringify(input.route), JSON.stringify(input.blockers), this.timestamp(), existing.id, this.projectId);
         this.insertEvent({
           task_id: existing.id, event_type: "memory_context_loaded",
           summary: memoryStatus === "ready" ? "Loaded bounded ai-memory context; verify it against current source." : `ai-memory context is ${memoryStatus}.`,
@@ -507,6 +822,7 @@ export class TyrantStore {
         this.insertGraphifyContextEvent(existing.id, graphifyStatus, graphifyMapStatus, graphifyRefs, input.graphify_error_code, input.host_id, input.session_id);
         const result = this.getTask(existing.id);
         this.saveReplay(this.projectId, input.request_id, replayInput, result);
+        this.completeProviderOperation("prepare", this.projectId, input.request_id, replayInput);
         return result;
       }
 
@@ -518,7 +834,7 @@ export class TyrantStore {
       }
 
       const id = randomUUID();
-      const timestamp = now();
+      const timestamp = this.timestamp();
       const graphifyStatus = input.graphify_status ?? "unavailable";
       const graphifyMapStatus = input.graphify_map_status ?? "missing";
       const graphifyRefs = redactTextArray(input.graphify_refs ?? []).slice(0, 10);
@@ -561,6 +877,7 @@ export class TyrantStore {
       this.insertGraphifyContextEvent(id, graphifyStatus, graphifyMapStatus, graphifyRefs, input.graphify_error_code, input.host_id, input.session_id);
       const result = this.getTask(id);
       this.saveReplay(this.projectId, input.request_id, replayInput, result);
+      this.completeProviderOperation("prepare", this.projectId, input.request_id, replayInput);
       return result;
     });
     return transaction();
@@ -573,6 +890,7 @@ export class TyrantStore {
       const current = this.ensureTask(input.task_id);
       const replayed = this.replay<Record<string, unknown>>(input.task_id, input.request_id, input);
       if (replayed) return replayed;
+      this.reserveFinishOperation(input.request_id, input.task_id, input);
       const allowed: Record<TaskLifecycleState, TaskLifecycleState[]> = {
         new: ["planned", "blocked"], planned: ["in_progress", "blocked"],
         in_progress: ["verifying", "blocked", "handoff"], verifying: ["in_progress", "blocked", "handoff"],
@@ -581,7 +899,7 @@ export class TyrantStore {
       if (!allowed[current.lifecycle_state]?.includes(input.next_state)) {
         throw new TyrantError("INVALID_STATE", `Cannot transition task from ${current.lifecycle_state} to ${input.next_state}.`);
       }
-      const timestamp = now();
+      const timestamp = this.timestamp();
       const status: TaskStatus = input.next_state === "blocked" ? "blocked" : input.next_state === "handoff" ? "handoff" : "active";
       this.db.query(
         "UPDATE tasks SET lifecycle_state = ?, status = ?, updated_at = ?, finish_summary = NULL, next_action = NULL, finished_at = NULL WHERE id = ? AND project_id = ?",
@@ -627,7 +945,7 @@ export class TyrantStore {
       const checkpoint = {
         id: randomUUID(), phase: safe.phase, last_reliable_step: safe.last_reliable_step,
         next_action: safe.next_action, blocker: safe.blocker ?? null,
-        changed_files: safe.changed_files, evidence_refs: safe.evidence_refs, created_at: now(),
+        changed_files: safe.changed_files, evidence_refs: safe.evidence_refs, created_at: this.timestamp(),
         intent: safe.intent ?? null, constraints: safe.constraints, non_goals: safe.non_goals,
         plan_progress: safe.plan_progress, checks: safe.checks, ai_memory_refs: safe.ai_memory_refs,
         graphify_refs: safe.graphify_refs, actor: safe.actor ?? null, host_id: safe.host_id ?? null, session_id: safe.session_id ?? null,
@@ -686,7 +1004,7 @@ export class TyrantStore {
       if (replayed) return replayed;
       const evidence = {
         id: randomUUID(), task_id: safe.task_id, check_id: safe.check_id, status: safe.status,
-        summary: safe.summary, evidence_ref: safe.evidence_ref ?? null, created_at: now(),
+        summary: safe.summary, evidence_ref: safe.evidence_ref ?? null, created_at: this.timestamp(),
       };
       this.db.query(
         "INSERT INTO evidence(id,task_id,check_id,status,summary,evidence_ref,created_at) VALUES(?,?,?,?,?,?,?)",
@@ -724,7 +1042,7 @@ export class TyrantStore {
         || current.memory_error_code !== errorCode
         || current.memory_error_step !== errorStep;
       if (!changed) return this.getTask(input.task_id);
-      const timestamp = now();
+      const timestamp = this.timestamp();
       this.db.query(
         "UPDATE tasks SET memory_sync_status = ?, memory_handoff_status = ?, memory_page_ref = ?, memory_handoff_id = ?, memory_error_code = ?, memory_error_step = ?, updated_at = ? WHERE id = ? AND project_id = ?",
       ).run(input.status, input.handoff_status, pageRef, handoffIdValue, errorCode, errorStep, timestamp, input.task_id, this.projectId);
@@ -758,7 +1076,7 @@ export class TyrantStore {
       if (safe.status === "completed" && ["blocked", "handoff"].includes(current.lifecycle_state)) {
         throw new TyrantError("INVALID_STATE", "Resume the blocked or handed-off task before completing it.");
       }
-      const timestamp = now();
+      const timestamp = this.timestamp();
       const lifecycleState: TaskLifecycleState = safe.status === "completed" ? "completed" : safe.status;
       this.db.query(
         "UPDATE tasks SET status = ?, lifecycle_state = ?, updated_at = ?, finish_summary = ?, next_action = ?, finished_at = ? WHERE id = ? AND project_id = ?",
@@ -783,7 +1101,7 @@ export class TyrantStore {
 
 export function withTyrantStore<T>(
   operation: (store: TyrantStore) => T,
-  options: { projectRoot?: string; stateDirectory?: string } = {},
+  options: { projectRoot?: string; stateDirectory?: string; clock?: () => Date; replayRetentionDays?: number } = {},
 ): T {
   const store = new TyrantStore(options);
   try {

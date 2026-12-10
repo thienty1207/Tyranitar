@@ -77,6 +77,8 @@ test("automatic host preflight returns Matt, Memory, Graphify, and selected skil
   expect(result.context).toContain("src/routes/list.ts");
   expect(result.context).toContain("Tyrant built-in Matt Pocock-inspired orchestration policy");
   expect(result.context).toContain("Full instructions for tdd.");
+  expect(result.skill_injection).toMatchObject({ injected_skill_ids: ["matt-pocock-main-flow", "matt-tdd"], omitted_skill_ids: [] });
+  expect(result.injected_skills.map((skill: { skill_id: string }) => skill.skill_id)).toEqual(["matt-pocock-main-flow", "matt-tdd"]);
   expect(result.skill_loads.map((skill: { source_skill_id: string }) => skill.source_skill_id)).toEqual(["tyrant-matt-orchestrator", "tdd"]);
   expect(result.skill_loads[0]).toMatchObject({ method: "tyrant_builtin_policy", status: "loaded" });
   expect(result.code_change_allowed).toBe(true);
@@ -390,11 +392,14 @@ test("skill load events are recorded only after the host confirms context inject
     loaded_skills: [
       { skill_id: "matt-pocock-main-flow", source_skill_id: "ask-matt", status: "loaded" as const, method: "host_skill_file" as const, content: "Matt instructions." },
     ],
+    injected_skills: [
+      { skill_id: "matt-pocock-main-flow", source_skill_id: "ask-matt", status: "loaded" as const, method: "host_skill_file" as const, content: "Matt instructions." },
+    ],
   };
 
   const recorded = await adapterApi.recordAutomaticSkillInjection({ ...result, context_injected: true }, async (name, args) => {
     calls.push({ name, args });
-    return {};
+    return { structuredContent: { event: { event_type: "skill_loaded", skill_id: "matt-pocock-main-flow" } } };
   });
 
   expect(calls).toHaveLength(1);
@@ -405,6 +410,26 @@ test("skill load events are recorded only after the host confirms context inject
   expect((calls[0].args.summary as string)).toContain("host_skill_file");
   expect((calls[0].args.evidence_refs as string[])[0]).toContain("host-hook://codex/");
   expect(recorded.recorded).toBe(1);
+});
+
+test("skill injection recorder counts only validated successful MCP mutations", async () => {
+  expect(adapterApi?.recordAutomaticSkillInjection).toBeDefined();
+  if (!adapterApi) return;
+  const injected = [
+    { skill_id: "matt-tdd", source_skill_id: "tdd", method: "host_skill_file" as const, status: "loaded" as const, content: "TDD" },
+    { skill_id: "security-audit", source_skill_id: "security-audit", method: "host_skill_file" as const, status: "loaded" as const, content: "Audit" },
+    { skill_id: "design-taste-frontend", source_skill_id: "design-taste-frontend", method: "host_skill_file" as const, status: "loaded" as const, content: "Design" },
+  ];
+  const responses = [
+    { isError: true, content: [{ type: "text", text: "quota" }] },
+    { structuredContent: { event: { event_type: "skill_loaded", skill_id: "wrong-skill" } } },
+    { structuredContent: { event: { event_type: "skill_loaded", skill_id: "design-taste-frontend" } } },
+  ];
+  const result = await adapterApi.recordAutomaticSkillInjection({
+    task_id: "task", request_id: "request", host_id: "codex", session_id: "session",
+    context_injected: true, injected_skills: injected,
+  }, async () => responses.shift());
+  expect(result).toEqual({ recorded: 1, errors: ["matt-tdd:event_record_failed", "security-audit:event_record_failed"] });
 });
 
 test("local adapter calls the real Tyrant MCP server through an in-process transport", async () => {
@@ -581,6 +606,15 @@ test("Claude Code keeps prompts available when skill context exceeds its inline 
   expect(result.code_change_allowed).toBe(true);
   expect(result.context.length).toBeLessThanOrEqual(9_000);
   expect(result.context).toContain("optional context was omitted");
+  expect(result.skill_injection).toMatchObject({ status: "degraded", injected_skill_ids: [], omitted_skill_ids: ["matt-pocock-main-flow", "matt-tdd"] });
+  expect(result.injected_skills).toEqual([]);
+  const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+  const recorded = await adapterApi.recordAutomaticSkillInjection({ ...result, context_injected: true }, async (name, args) => {
+    calls.push({ name, args });
+    return { structuredContent: { event: { event_type: "skill_loaded", skill_id: "matt-tdd" } } };
+  });
+  expect(recorded.recorded).toBe(0);
+  expect(calls).toEqual([]);
 });
 
 test("Codex and Claude Code prompt hooks return their documented additional-context payload", () => {

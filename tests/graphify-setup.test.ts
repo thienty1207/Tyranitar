@@ -92,6 +92,29 @@ test("bootstraps missing uv privately and still requests a Tyrant-managed Python
   expect(installArgs).not.toContain("--tool-dir");
 });
 
+test("cancels Graphify runtime bootstrap when its caller deadline expires", async () => {
+  const selected = options("cancel-bootstrap");
+  const controller = new AbortController();
+  let resolveSignalSeen!: () => void;
+  const signalSeen = new Promise<void>((resolve) => { resolveSignalSeen = resolve; });
+  const operation = ensureGraphifyRuntime({
+    ...selected,
+    signal: controller.signal,
+    runCommand: async () => ({ exitCode: 127, stdout: "" }),
+    bootstrapUv: async (_directory, _platform, _arch, signal) => {
+      expect(signal).toBe(controller.signal);
+      resolveSignalSeen();
+      return await new Promise<string>((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(new Error("graphify_cancelled")), { once: true });
+      });
+    },
+  });
+
+  await signalSeen;
+  controller.abort();
+  await expect(operation).rejects.toThrow("graphify_cancelled");
+});
+
 test("builds the Windows uv extraction command from the downloaded archive", async () => {
   const command = await import("../src/setup/graphify-runtime").then((module) => module.buildUvExtractionCommand?.());
   expect(command).toContain("ZipFile");

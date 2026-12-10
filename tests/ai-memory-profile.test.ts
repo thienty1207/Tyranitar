@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type { VaultProfile } from "../src/setup/profiles";
@@ -212,6 +213,125 @@ test("setup privately provisions the pinned AI-Memory binary when no system exec
 
     expect(installedPaths).toEqual([f.stateDirectory]);
     expect(result).toMatchObject({ authStatus: "ready", version: pinnedMemoryVersion });
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("cancels AI-Memory runtime provisioning when the preflight signal aborts", async () => {
+  expect(runtimeApi?.ensureAiMemoryProfile).toBeDefined();
+  if (!runtimeApi) return;
+  const f = await fixture();
+  const controller = new AbortController();
+  let resolveSignalSeen!: () => void;
+  const signalSeen = new Promise<void>((resolve) => { resolveSignalSeen = resolve; });
+  let commandsStarted = false;
+  try {
+    const profile: VaultProfile = {
+      id: "profile-cancel-install", name: "Cancel install", vaultPath: f.vaultA,
+      endpoint: "http://127.0.0.1:49375/mcp", configPath: join(f.vaultA, "config.toml"),
+      createdAt: "2026-11-19T00:00:00.000Z", updatedAt: "2026-11-19T00:00:00.000Z",
+    };
+    const operation = runtimeApi.ensureAiMemoryProfile(profile, {
+      stateDirectory: f.stateDirectory,
+      platform: "win32",
+      arch: "x64",
+      resolveSystemExecutable: () => undefined,
+      signal: controller.signal,
+      installRuntime: async (_directory: string, _platform: NodeJS.Platform, _arch: string, signal?: AbortSignal) => {
+        expect(signal).toBe(controller.signal);
+        resolveSignalSeen();
+        return await new Promise<string>((_resolve, reject) => {
+          signal?.addEventListener("abort", () => reject(new Error("ai_memory_cancelled")), { once: true });
+        });
+      },
+      runCommand: async () => { commandsStarted = true; return { exitCode: 0, stdout: `ai-memory ${pinnedMemoryVersion}` }; },
+    });
+    await signalSeen;
+    controller.abort();
+    await expect(operation).rejects.toThrow("ai_memory_cancelled");
+    expect(commandsStarted).toBe(false);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("stops a newly started AI-Memory server when preflight is cancelled", async () => {
+  expect(runtimeApi?.ensureAiMemoryProfile).toBeDefined();
+  if (!runtimeApi) return;
+  const f = await fixture();
+  const controller = new AbortController();
+  let resolveStarted!: () => void;
+  const started = new Promise<void>((resolve) => { resolveStarted = resolve; });
+  const stopped: number[] = [];
+  try {
+    const config = await writeAiMemoryConfig(f.vaultA, "auth-tokens/default", "runtime-secret");
+    const profile: VaultProfile = {
+      id: "profile-cancel-server", name: "Cancel server", vaultPath: f.vaultA,
+      endpoint: "http://127.0.0.1:49375/mcp", configPath: config.configPath,
+      createdAt: "2026-11-19T00:00:00.000Z", updatedAt: "2026-11-19T00:00:00.000Z",
+    };
+    const operation = runtimeApi.ensureAiMemoryProfile(profile, {
+      stateDirectory: f.stateDirectory,
+      executable: "ai-memory.exe",
+      platform: "win32",
+      arch: "x64",
+      signal: controller.signal,
+      runCommand: async (_executable: string, args: string[]) => ({
+        exitCode: 0, stdout: args[0] === "--version" ? `ai-memory ${pinnedMemoryVersion}` : "initialized",
+      }),
+      inspectEndpointOwner: async () => "absent",
+      startServer: async () => { resolveStarted(); return 43210; },
+      stopServer: (processId: number) => { stopped.push(processId); },
+      wait: async (_milliseconds: number, signal?: AbortSignal) => await new Promise<void>((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(new Error("ai_memory_cancelled")), { once: true });
+      }),
+    });
+    await started;
+    controller.abort();
+    await expect(operation).rejects.toThrow("ai_memory_cancelled");
+    expect(stopped).toEqual([43210]);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("cancellation terminates an active AI-Memory setup subprocess", async () => {
+  expect(runtimeApi?.ensureAiMemoryProfile).toBeDefined();
+  if (!runtimeApi) return;
+  if (process.platform === "win32") return;
+  const f = await fixture();
+  const executable = join(f.root, "slow-ai-memory");
+  const pidPath = join(f.root, "ai-memory.pid");
+  await writeFile(executable, `#!/bin/sh\nprintf '%s' "$$" > '${pidPath}'\nexec sleep 30\n`, { mode: 0o700 });
+  const controller = new AbortController();
+  try {
+    const profile: VaultProfile = {
+      id: "profile-cancel-command", name: "Cancel command", vaultPath: f.vaultA,
+      endpoint: "http://127.0.0.1:49375/mcp", configPath: join(f.vaultA, "config.toml"),
+      createdAt: "2026-11-19T00:00:00.000Z", updatedAt: "2026-11-19T00:00:00.000Z",
+    };
+    const operation = runtimeApi.ensureAiMemoryProfile(profile, {
+      stateDirectory: f.stateDirectory,
+      executable,
+      platform: "linux",
+      arch: "x64",
+      signal: controller.signal,
+    });
+    const deadline = Date.now() + 2_000;
+    while (!existsSync(pidPath) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(existsSync(pidPath)).toBe(true);
+    const pid = Number(await readFile(pidPath, "utf8"));
+    controller.abort();
+    await expect(operation).rejects.toThrow("ai_memory_cancelled");
+    const exitDeadline = Date.now() + 1_000;
+    let stillRunning = true;
+    while (stillRunning && Date.now() < exitDeadline) {
+      try { process.kill(pid, 0); await new Promise((resolve) => setTimeout(resolve, 10)); }
+      catch { stillRunning = false; }
+    }
+    try { process.kill(pid, "SIGKILL"); } catch { /* The setup command may already have exited. */ }
+    expect(stillRunning).toBe(false);
   } finally {
     await rm(f.root, { recursive: true, force: true });
   }

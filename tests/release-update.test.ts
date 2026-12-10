@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { mkdtemp, rm } from "node:fs/promises";
 import { afterAll } from "bun:test";
 import { activateVaultProfile, bindProjectProfile, resolveProjectProfile } from "../src/setup/profiles";
@@ -177,11 +177,84 @@ test("does not install or activate a release when its downloaded bytes fail the 
   expect(calls).toEqual([]);
 });
 
-test("reports already-current releases without downloading or changing the active version", async () => {
+test("a newer release becomes active only after its complete refreshed generation is ready", async () => {
+  if (!releaseUpdateApi) throw new Error("release_update_module_missing");
+  const stateDirectory = join(fixtures, "staged-release-activation-state");
+  const versions = join(stateDirectory, "versions");
+  const priorRoot = join(versions, "0.1.0");
+  const packageRoot = join(versions, "0.1.1");
+  const generationRoot = join(versions, "0.1.1-generation-test");
+  await Promise.all([priorRoot, packageRoot].map((root) => mkdir(root, { recursive: true })));
+  await writeFile(join(priorRoot, "package.json"), JSON.stringify({ name: "tyrant-engine", version: "0.1.0" }));
+  await writeFile(join(packageRoot, "package.json"), JSON.stringify({ name: "tyrant-engine", version: "0.1.1" }));
+  const currentFile = join(stateDirectory, "current.txt");
+  await writeFile(currentFile, `${priorRoot}\n`);
+  const bytes = new TextEncoder().encode("verified 0.1.1 archive");
+  const digest = createHash("sha256").update(bytes).digest("hex");
+  let pointerDuringRefresh = "";
+  let projectsRoot = "";
+  const result = await releaseUpdateApi.updateTyrant({
+    platform: "linux", currentVersion: "0.1.0", currentRoot: priorRoot, stateDirectory, env: {},
+    fetch: async (input) => String(input).includes("api.github.com")
+      ? new Response(JSON.stringify(releaseFixture(digest, "linux")), { status: 200 })
+      : new Response(bytes, { status: 200 }),
+    installArchive: async () => packageRoot,
+    refreshComponents: async (root) => {
+      pointerDuringRefresh = (await readFile(currentFile, "utf8")).trim();
+      expect(root).toBe(packageRoot);
+      await mkdir(generationRoot, { recursive: true });
+      await writeFile(join(generationRoot, "package.json"), JSON.stringify({ name: "tyrant-engine", version: "0.1.1" }));
+      const pointerTemp = `${currentFile}.tmp`;
+      await writeFile(pointerTemp, `${generationRoot}\n`);
+      await rename(pointerTemp, currentFile);
+      return { status: "ready", active_root: generationRoot };
+    },
+    refreshDsh: async (root) => { expect(root).toBe(generationRoot); return { status: "installed", profile: "desktop" }; },
+    refreshProjects: async (root) => { projectsRoot = root; return []; },
+  });
+
+  expect(pointerDuringRefresh).toBe(priorRoot);
+  expect((await readFile(currentFile, "utf8")).trim()).toBe(generationRoot);
+  expect(projectsRoot).toBe(generationRoot);
+  expect(result).toMatchObject({ status: "updated", previous_version: "0.1.0", version: "0.1.1" });
+});
+
+test("a failed new-release refresh keeps the prior release active and reconciles from it", async () => {
+  if (!releaseUpdateApi) throw new Error("release_update_module_missing");
+  const stateDirectory = join(fixtures, "failed-release-activation-state");
+  const versions = join(stateDirectory, "versions");
+  const priorRoot = join(versions, "0.1.0");
+  const packageRoot = join(versions, "0.1.1");
+  await Promise.all([priorRoot, packageRoot].map((root) => mkdir(root, { recursive: true })));
+  await writeFile(join(priorRoot, "package.json"), JSON.stringify({ name: "tyrant-engine", version: "0.1.0" }));
+  await writeFile(join(packageRoot, "package.json"), JSON.stringify({ name: "tyrant-engine", version: "0.1.1" }));
+  const currentFile = join(stateDirectory, "current.txt");
+  await writeFile(currentFile, `${priorRoot}\n`);
+  const bytes = new TextEncoder().encode("verified 0.1.1 archive");
+  const digest = createHash("sha256").update(bytes).digest("hex");
+  let projectsRoot = "";
+  const result = await releaseUpdateApi.updateTyrant({
+    platform: "linux", currentVersion: "0.1.0", currentRoot: priorRoot, stateDirectory, env: {},
+    fetch: async (input) => String(input).includes("api.github.com")
+      ? new Response(JSON.stringify(releaseFixture(digest, "linux")), { status: 200 })
+      : new Response(bytes, { status: 200 }),
+    installArchive: async () => packageRoot,
+    refreshComponents: async () => ({ status: "ready_with_gaps", error: "component_snapshot_validation_failed" }),
+    refreshDsh: async (root) => { expect(root).toBe(priorRoot); return { status: "installed", profile: "desktop" }; },
+    refreshProjects: async (root) => { projectsRoot = root; return []; },
+  });
+
+  expect((await readFile(currentFile, "utf8")).trim()).toBe(priorRoot);
+  expect(projectsRoot).toBe(priorRoot);
+  expect(result).toMatchObject({ status: "updated_with_gaps", previous_version: "0.1.0", version: "0.1.0" });
+});
+
+test("reconciles DSH and registered projects for an already-current release without downloading", async () => {
   if (!releaseUpdateApi) throw new Error("release_update_module_missing");
   const bytes = new TextEncoder().encode("unused");
   const digest = createHash("sha256").update(bytes).digest("hex");
   let requestCount = 0;
+  const refreshes: string[] = [];
   const result = await releaseUpdateApi.updateTyrant({
     platform: "win32",
     currentVersion: "0.1.1",
@@ -190,9 +263,15 @@ test("reports already-current releases without downloading or changing the activ
     fetch: async () => { requestCount += 1; return new Response(JSON.stringify(releaseFixture(digest)), { status: 200 }); },
     installArchive: async () => { throw new Error("must_not_install"); },
     activateVersion: async () => { throw new Error("must_not_activate"); },
-    refreshComponents: async () => ({ status: "ready" }),
+    refreshComponents: async () => { refreshes.push("components"); return { status: "ready" }; },
+    refreshDsh: async () => { refreshes.push("dsh"); return { status: "installed", profile: "desktop" }; },
+    refreshProjects: async () => { refreshes.push("projects"); return [{ project_root: "C:/project", status: "updated" }]; },
   });
-  expect(result).toEqual({ status: "up_to_date", previous_version: "0.1.1", version: "0.1.1", components: { status: "ready" } });
+  expect(result).toMatchObject({
+    status: "up_to_date", previous_version: "0.1.1", version: "0.1.1", components: { status: "ready" },
+    dsh_plugin: { status: "installed" }, projects: [{ project_root: "C:/project", status: "updated" }],
+  });
+  expect(refreshes).toEqual(["components", "dsh", "projects"]);
   expect(requestCount).toBe(1);
 });
 
@@ -238,4 +317,41 @@ test("default update refreshes registered projects while preserving their vault 
   const after = await resolveProjectProfile(projectRoot, { stateDirectory });
   expect(after?.binding.profileId).toBe(profile.id);
   expect(after?.binding.scope).toEqual(binding.scope);
+});
+
+test("release update reconciles projects in a fresh process against the active skill snapshot", { timeout: 30_000 }, async () => {
+  if (!releaseUpdateApi) throw new Error("release_update_module_missing");
+  const stateDirectory = join(fixtures, "fresh-process-state");
+  const projectRoot = join(fixtures, "fresh-process-project");
+  const vaultPath = join(fixtures, "fresh-process-vault");
+  const tyrantRoot = resolve(import.meta.dir, "..");
+  await Promise.all([mkdir(projectRoot, { recursive: true }), mkdir(vaultPath, { recursive: true })]);
+  const profile = await activateVaultProfile({
+    vaultPath, name: "Fresh process vault", endpoint: "http://127.0.0.1:49375/mcp", configPath: join(vaultPath, "config.toml"),
+  }, { stateDirectory });
+  const binding = await bindProjectProfile({ projectRoot, profile }, { stateDirectory });
+  const profileGuidance = { profileId: profile.id, profileName: profile.name, ...binding.scope };
+  expect((await installProjectAdapters({ projectRoot, tyrantRoot, hosts: ["codex"], profileGuidance })).status).toBe("installed");
+  await registerInstalledProject(projectRoot, ["codex"], { stateDirectory });
+
+  const bytes = new TextEncoder().encode("same-version fresh-process fixture");
+  const digest = createHash("sha256").update(bytes).digest("hex");
+  const result = await releaseUpdateApi.updateTyrant({
+    platform: "linux",
+    currentVersion: "0.1.2",
+    currentRoot: tyrantRoot,
+    stateDirectory,
+    env: {},
+    fetch: async () => new Response(JSON.stringify(releaseFixture(digest, "linux")), { status: 200 }),
+    refreshComponents: async () => ({ status: "ready" }),
+    refreshDsh: async () => ({ status: "installed", profile: "desktop" }),
+  });
+
+  expect(result).toMatchObject({
+    status: "up_to_date",
+    projects: [{ project_root: realpathSync.native(projectRoot), status: "already_current" }],
+  });
+  expect(await resolveProjectProfile(projectRoot, { stateDirectory })).toMatchObject({
+    binding: { profileId: profile.id, scope: binding.scope },
+  });
 });

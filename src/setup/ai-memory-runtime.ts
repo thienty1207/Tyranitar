@@ -53,15 +53,17 @@ export type AiMemoryRuntimeDependencies = {
   stateDirectory?: string;
   platform?: NodeJS.Platform;
   arch?: string;
+  signal?: AbortSignal;
   fetcher?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
   resolveSystemExecutable?: () => string | undefined;
-  installRuntime?: (stateDirectory: string, platform: NodeJS.Platform, arch: string) => Promise<string>;
-  runCommand?: (executable: string, args: string[], env?: Record<string, string>, timeoutMs?: number) => Promise<{ exitCode: number; stdout: string; stderr?: string }>;
-  probe?: (config: AiMemoryProfileConfig, profile: VaultProfile, allowIdentityCreate: boolean) => Promise<AiMemoryIdentity>;
-  startServer?: (executable: string, args: string[]) => Promise<number>;
-  inspectEndpointOwner?: (config: AiMemoryProfileConfig, expectedProcessId?: number) => Promise<"owned" | "absent" | "foreign">;
-  allocatePort?: (host: string) => Promise<number>;
-  wait?: (milliseconds: number) => Promise<void>;
+  installRuntime?: (stateDirectory: string, platform: NodeJS.Platform, arch: string, signal?: AbortSignal) => Promise<string>;
+  runCommand?: (executable: string, args: string[], env?: Record<string, string>, timeoutMs?: number, signal?: AbortSignal) => Promise<{ exitCode: number; stdout: string; stderr?: string }>;
+  probe?: (config: AiMemoryProfileConfig, profile: VaultProfile, allowIdentityCreate: boolean, signal?: AbortSignal) => Promise<AiMemoryIdentity>;
+  startServer?: (executable: string, args: string[], signal?: AbortSignal) => Promise<number>;
+  stopServer?: (processId: number) => void | Promise<void>;
+  inspectEndpointOwner?: (config: AiMemoryProfileConfig, expectedProcessId?: number, signal?: AbortSignal) => Promise<"owned" | "absent" | "foreign">;
+  allocatePort?: (host: string, signal?: AbortSignal) => Promise<number>;
+  wait?: (milliseconds: number, signal?: AbortSignal) => Promise<void>;
   retries?: number;
   startupDelayMs?: number;
   initialize?: boolean;
@@ -165,11 +167,20 @@ function resolveExecutable(dependencies: AiMemoryRuntimeDependencies): { explici
   return { ...(system ? { system } : {}) };
 }
 
-async function defaultRunCommand(executable: string, args: string[], env?: Record<string, string>, timeoutMs = 120_000): Promise<{ exitCode: number; stdout: string; stderr?: string }> {
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw new Error("ai_memory_cancelled");
+}
+
+function timedSignal(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+  return signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
+}
+
+async function defaultRunCommand(executable: string, args: string[], env?: Record<string, string>, timeoutMs = 120_000, signal?: AbortSignal): Promise<{ exitCode: number; stdout: string; stderr?: string }> {
   try {
-    const result = await execFile(executable, args, { windowsHide: true, maxBuffer: 1024 * 1024, encoding: "utf8", timeout: Math.max(250, Math.min(120_000, timeoutMs)), ...(env ? { env } : {}) });
+    const result = await execFile(executable, args, { windowsHide: true, maxBuffer: 1024 * 1024, encoding: "utf8", timeout: Math.max(250, Math.min(120_000, timeoutMs)), ...(signal ? { signal } : {}), ...(env ? { env } : {}) });
     return { exitCode: 0, stdout: result.stdout };
   } catch (error) {
+    throwIfAborted(signal);
     const value = error as NodeJS.ErrnoException & { code?: number; stdout?: string; stderr?: string };
     if (typeof value.code === "number") return { exitCode: value.code, stdout: value.stdout ?? "", stderr: value.stderr };
     throw new Error("ai_memory_command_failed");
@@ -217,8 +228,9 @@ async function verifyManagedAiMemoryRuntime(directory: string, platform: "win32"
 
 export async function installPinnedAiMemoryRuntime(
   stateDirectory: string,
-  options: { platform?: NodeJS.Platform; arch?: string; fetcher?: AiMemoryRuntimeDependencies["fetcher"]; runCommand?: AiMemoryRuntimeDependencies["runCommand"] } = {},
+  options: { platform?: NodeJS.Platform; arch?: string; fetcher?: AiMemoryRuntimeDependencies["fetcher"]; runCommand?: AiMemoryRuntimeDependencies["runCommand"]; signal?: AbortSignal } = {},
 ): Promise<string> {
+  throwIfAborted(options.signal);
   const platform = options.platform ?? process.platform;
   const arch = options.arch ?? process.arch;
   if ((platform !== "win32" && platform !== "linux") || arch !== "x64") throw new Error("ai_memory_provision_platform_unsupported");
@@ -228,6 +240,7 @@ export async function installPinnedAiMemoryRuntime(
   const destination = managedAiMemoryDirectory(normalizedState);
   const expectedExecutable = join(destination, asset.executable);
   const managedExecutable = await verifyManagedAiMemoryRuntime(destination, platform as "win32" | "linux");
+  throwIfAborted(options.signal);
   if (managedExecutable && managedExecutable === expectedExecutable) return managedExecutable;
   if (existsSync(destination)) throw new Error("ai_memory_managed_state_conflict");
   await mkdir(runtimeRoot, { recursive: true });
@@ -235,14 +248,17 @@ export async function installPinnedAiMemoryRuntime(
   try {
     let response: Response;
     try {
-      response = await (options.fetcher ?? fetch)(asset.url, { signal: AbortSignal.timeout(60_000), redirect: "follow" });
+      response = await (options.fetcher ?? fetch)(asset.url, { signal: timedSignal(options.signal, 60_000), redirect: "follow" });
     } catch {
+      throwIfAborted(options.signal);
       throw new Error("ai_memory_download_failed");
     }
+    throwIfAborted(options.signal);
     if (!response.ok) throw new Error("ai_memory_download_failed");
     const length = Number(response.headers.get("content-length") ?? 0);
     if (length > AI_MEMORY_MAX_ARCHIVE_BYTES) throw new Error("ai_memory_archive_too_large");
     const archive = new Uint8Array(await response.arrayBuffer());
+    throwIfAborted(options.signal);
     if (archive.length > AI_MEMORY_MAX_ARCHIVE_BYTES) throw new Error("ai_memory_archive_too_large");
     const archiveSha256 = createHash("sha256").update(archive).digest("hex");
     if (archiveSha256 !== asset.sha256) throw new Error("ai_memory_checksum_mismatch");
@@ -263,15 +279,15 @@ export async function installPinnedAiMemoryRuntime(
       };
       const extracted = await (options.runCommand ?? defaultRunCommand)("powershell.exe", [
         "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", buildAiMemoryExtractionCommand(),
-      ], extractEnv, 60_000);
+      ], extractEnv, 60_000, options.signal);
       if (extracted.exitCode !== 0 || !existsSync(stagedExecutable)) throw new Error("ai_memory_extract_failed");
     } else {
       const tar = options.runCommand ?? defaultRunCommand;
-      const listing = await tar("tar", ["-tzf", archivePath], sanitizedRuntimeEnvironment(process.env), 60_000);
+      const listing = await tar("tar", ["-tzf", archivePath], sanitizedRuntimeEnvironment(process.env), 60_000, options.signal);
       if (listing.exitCode !== 0 || !listing.stdout.trim()) throw new Error("ai_memory_archive_invalid");
       const entries = listing.stdout.split(/\r?\n/).filter(Boolean);
       if (entries.some((entry) => entry.startsWith("/") || entry.split("/").some((part) => part === ".." || part === "."))) throw new Error("ai_memory_archive_path_invalid");
-      const unpacked = await tar("tar", ["-xzf", archivePath, "-C", extractionPath], sanitizedRuntimeEnvironment(process.env), 60_000);
+      const unpacked = await tar("tar", ["-xzf", archivePath, "-C", extractionPath], sanitizedRuntimeEnvironment(process.env), 60_000, options.signal);
       if (unpacked.exitCode !== 0) throw new Error("ai_memory_extract_failed");
       const candidates: string[] = [];
       async function findExecutable(directory: string): Promise<void> {
@@ -287,6 +303,7 @@ export async function installPinnedAiMemoryRuntime(
       await copyFile(candidates[0]!, stagedExecutable);
       await chmod(stagedExecutable, 0o700);
     }
+    throwIfAborted(options.signal);
     const stagedInfo = await lstat(stagedExecutable);
     if (!stagedInfo.isFile() || stagedInfo.isSymbolicLink() || stagedInfo.size < 1024 || stagedInfo.size > 128 * 1024 * 1024) {
       throw new Error("ai_memory_binary_invalid");
@@ -299,6 +316,7 @@ export async function installPinnedAiMemoryRuntime(
       executable_sha256: createHash("sha256").update(executableBytes).digest("hex"),
     };
     await writeFile(join(readyPath, "runtime.json"), `${JSON.stringify(metadata, null, 2)}\n`, { flag: "wx", mode: 0o600 });
+    throwIfAborted(options.signal);
     try {
       await rename(readyPath, destination);
     } catch (error) {
@@ -313,52 +331,101 @@ export async function installPinnedAiMemoryRuntime(
   }
 }
 
-async function defaultStartServer(executable: string, args: string[]): Promise<number> {
+async function defaultStartServer(executable: string, args: string[], signal?: AbortSignal): Promise<number> {
+  throwIfAborted(signal);
   return await new Promise<number>((resolveStart, rejectStart) => {
     const child = spawnProcess(executable, args, { detached: true, stdio: "ignore", windowsHide: true });
-    child.once("error", () => rejectStart(new Error("ai_memory_server_start_failed")));
+    let settled = false;
+    const cleanup = () => signal?.removeEventListener("abort", onAbort);
+    const onAbort = () => {
+      try { child.kill(); } catch { /* The child may exit while cancellation is delivered. */ }
+      cleanup();
+      if (!settled) { settled = true; rejectStart(new Error("ai_memory_cancelled")); }
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    child.once("error", () => {
+      cleanup();
+      if (!settled) { settled = true; rejectStart(new Error("ai_memory_server_start_failed")); }
+    });
     child.once("spawn", () => {
+      if (signal?.aborted) { onAbort(); return; }
       if (!child.pid) {
-        rejectStart(new Error("ai_memory_server_start_failed"));
+        cleanup();
+        if (!settled) { settled = true; rejectStart(new Error("ai_memory_server_start_failed")); }
         return;
       }
+      settled = true;
+      cleanup();
       child.unref();
       resolveStart(child.pid);
     });
   });
 }
 
-async function allocatePort(host: string): Promise<number> {
+function stopServerProcess(processId: number): void {
+  try { process.kill(processId); } catch { /* The managed server may already have exited. */ }
+}
+
+function waitWithSignal(milliseconds: number, signal?: AbortSignal): Promise<void> {
+  throwIfAborted(signal);
+  return new Promise<void>((resolveWait, rejectWait) => {
+    const cleanup = () => { clearTimeout(timer); signal?.removeEventListener("abort", abort); };
+    const timer = setTimeout(() => { cleanup(); resolveWait(); }, milliseconds);
+    const abort = () => { cleanup(); rejectWait(new Error("ai_memory_cancelled")); };
+    signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted) abort();
+  });
+}
+
+async function allocatePort(host: string, signal?: AbortSignal): Promise<number> {
+  throwIfAborted(signal);
   return await new Promise<number>((resolvePort, rejectPort) => {
     const server = createServer();
-    server.once("error", () => rejectPort(new Error("ai_memory_port_unavailable")));
+    let settled = false;
+    const cleanup = () => signal?.removeEventListener("abort", onAbort);
+    const reject = (error: Error) => { cleanup(); if (!settled) { settled = true; rejectPort(error); } };
+    const onAbort = () => { server.close(); reject(new Error("ai_memory_cancelled")); };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) { onAbort(); return; }
+    server.once("error", () => reject(new Error("ai_memory_port_unavailable")));
     server.listen(0, host, () => {
+      if (signal?.aborted) { onAbort(); return; }
       const address = server.address();
       if (!address || typeof address === "string") {
         server.close();
-        rejectPort(new Error("ai_memory_port_unavailable"));
+        reject(new Error("ai_memory_port_unavailable"));
         return;
       }
       const port = address.port;
-      server.close((error) => error ? rejectPort(new Error("ai_memory_port_unavailable")) : resolvePort(port));
+      server.close((error) => {
+        cleanup();
+        if (!settled) { settled = true; error ? rejectPort(new Error("ai_memory_port_unavailable")) : resolvePort(port); }
+      });
     });
   });
 }
 
-async function endpointReachable(host: string, port: number): Promise<boolean> {
+async function endpointReachable(host: string, port: number, signal?: AbortSignal): Promise<boolean> {
+  throwIfAborted(signal);
   return await new Promise<boolean>((resolveResult, rejectResult) => {
     const socket = createConnection({ host, port });
     const timer = setTimeout(() => {
       socket.destroy();
+      cleanup();
       rejectResult(new Error("ai_memory_endpoint_owner_unverified"));
     }, 750);
+    const abort = () => { clearTimeout(timer); socket.destroy(); rejectResult(new Error("ai_memory_cancelled")); };
+    signal?.addEventListener("abort", abort, { once: true });
+    const cleanup = () => signal?.removeEventListener("abort", abort);
     socket.once("connect", () => {
       clearTimeout(timer);
+      cleanup();
       socket.destroy();
       resolveResult(true);
     });
     socket.once("error", (error: NodeJS.ErrnoException) => {
       clearTimeout(timer);
+      cleanup();
       if (error.code === "ECONNREFUSED" || error.code === "EHOSTUNREACH") resolveResult(false);
       else rejectResult(new Error("ai_memory_endpoint_owner_unverified"));
     });
@@ -368,15 +435,17 @@ async function endpointReachable(host: string, port: number): Promise<boolean> {
 async function defaultInspectEndpointOwner(
   config: AiMemoryProfileConfig,
   expectedProcessId?: number,
+  signal?: AbortSignal,
 ): Promise<"owned" | "absent" | "foreign"> {
-  if (!await endpointReachable(config.bindHost, config.port)) return "absent";
+  throwIfAborted(signal);
+  if (!await endpointReachable(config.bindHost, config.port, signal)) return "absent";
   const env = {
     TYRANT_AI_MEMORY_PORT: String(config.port),
     TYRANT_AI_MEMORY_DATA_DIR: config.dataDirectory,
     TYRANT_AI_MEMORY_CONFIG: config.configPath,
     TYRANT_AI_MEMORY_EXPECTED_PID: expectedProcessId === undefined ? "" : String(expectedProcessId),
   };
-  const runCommand = defaultRunCommand;
+  const runCommand = (executable: string, args: string[], env?: Record<string, string>) => defaultRunCommand(executable, args, env, 120_000, signal);
   if (process.platform === "win32") {
     const script = [
       "$ErrorActionPreference='Stop'",
@@ -399,6 +468,7 @@ async function defaultInspectEndpointOwner(
   if (process.platform === "linux") {
     const inodes = new Set<string>();
     for (const table of ["/proc/net/tcp", "/proc/net/tcp6"]) {
+      throwIfAborted(signal);
       const contents = await readFile(table, "utf8").catch(() => "");
       for (const line of contents.split(/\r?\n/).slice(1)) {
         const columns = line.trim().split(/\s+/);
@@ -413,6 +483,7 @@ async function defaultInspectEndpointOwner(
       ? (await readdir("/proc")).filter((name) => /^\d+$/.test(name))
       : [String(expectedProcessId)];
     for (const pid of candidates) {
+      throwIfAborted(signal);
       let descriptors: string[];
       try { descriptors = await readdir(`/proc/${pid}/fd`); } catch { continue; }
       let ownsSocket = false;
@@ -444,22 +515,25 @@ async function defaultInspectEndpointOwner(
 export async function inspectAiMemoryEndpointOwner(
   config: AiMemoryProfileConfig,
   expectedProcessId?: number,
+  signal?: AbortSignal,
 ): Promise<"owned" | "absent" | "foreign"> {
-  return await defaultInspectEndpointOwner(config, expectedProcessId);
+  return await defaultInspectEndpointOwner(config, expectedProcessId, signal);
 }
 
-async function defaultProbe(config: AiMemoryProfileConfig, profile: VaultProfile, allowIdentityCreate: boolean): Promise<AiMemoryIdentity> {
+async function defaultProbe(config: AiMemoryProfileConfig, profile: VaultProfile, allowIdentityCreate: boolean, signal?: AbortSignal): Promise<AiMemoryIdentity> {
   const transport = new StreamableHTTPClientTransport(new URL(config.endpoint), {
-    requestInit: { headers: { Authorization: `Bearer ${config.authToken}` }, redirect: "error" },
+    requestInit: { headers: { Authorization: `Bearer ${config.authToken}` }, redirect: "error", ...(signal ? { signal } : {}) },
   });
   const client = new Client({ name: "tyrant-setup", version: TYRANT_VERSION });
   try {
-    await client.connect(transport, { timeout: 3_000 });
+    await client.connect(transport, { timeout: 3_000, ...(signal ? { signal } : {}) });
+    throwIfAborted(signal);
     const server = client.getServerVersion();
     const serverName = safeText(server?.name) ?? "";
     const version = safeText(server?.version) ?? "";
     if (!serverName.toLocaleLowerCase("en-US").includes("ai-memory")) throw new Error("ai_memory_server_identity_mismatch");
     const { tools } = await client.listTools();
+    throwIfAborted(signal);
     const available = new Set(tools.map((tool) => tool.name));
     if (REQUIRED_AI_MEMORY_TOOLS.some((name) => !available.has(name))) throw new Error("ai_memory_server_identity_mismatch");
     if (version !== AI_MEMORY_PINNED_VERSION) throw new Error("ai_memory_server_version_mismatch");
@@ -468,7 +542,7 @@ async function defaultProbe(config: AiMemoryProfileConfig, profile: VaultProfile
     const expectedBody = marker.body;
     let markerBody: string | undefined;
     try {
-      const result = await client.callTool({ name: "memory_read_page", arguments: { path: marker.path, scope: "global", max_chars: 2_000 } }, { timeout: 3_000 });
+      const result = await client.callTool({ name: "memory_read_page", arguments: { path: marker.path, scope: "global", max_chars: 2_000 } }, { timeout: 3_000, ...(signal ? { signal } : {}) });
       if (result.isError) {
         const payload = toolPayload(result);
         const errorCode = safeText(payload.errorCode) ?? safeText(objectValue(payload.error)?.code) ?? "";
@@ -491,7 +565,7 @@ async function defaultProbe(config: AiMemoryProfileConfig, profile: VaultProfile
         try {
           const created = await client.callTool({ name: "memory_write_page", arguments: {
           path: marker.path, body: expectedBody, scope: "global", create_only: true,
-          } }, { timeout: 3_000 });
+          } }, { timeout: 3_000, ...(signal ? { signal } : {}) });
           if (created.isError && !/precondition|already.exists|conflict/i.test(JSON.stringify(toolPayload(created)))) {
             throw new Error("ai_memory_identity_write_failed");
           }
@@ -502,7 +576,7 @@ async function defaultProbe(config: AiMemoryProfileConfig, profile: VaultProfile
             throw error;
           }
         }
-        const readBack = await client.callTool({ name: "memory_read_page", arguments: { path: marker.path, scope: "global", max_chars: 2_000 } }, { timeout: 3_000 });
+        const readBack = await client.callTool({ name: "memory_read_page", arguments: { path: marker.path, scope: "global", max_chars: 2_000 } }, { timeout: 3_000, ...(signal ? { signal } : {}) });
         if (readBack.isError) throw new Error("ai_memory_identity_read_failed");
         markerBody = safeText(toolPayload(readBack).body);
       } catch (error) {
@@ -573,6 +647,8 @@ export async function ensureAiMemoryProfile(
   profile: VaultProfile,
   dependencies: AiMemoryRuntimeDependencies = {},
 ): Promise<AiMemoryRuntimeResult> {
+  const signal = dependencies.signal;
+  throwIfAborted(signal);
   const runCommand = dependencies.runCommand ?? defaultRunCommand;
   const platform = dependencies.platform ?? process.platform;
   const arch = dependencies.arch ?? process.arch;
@@ -583,16 +659,20 @@ export async function ensureAiMemoryProfile(
   const executableIsExplicit = Boolean(selected.explicit);
   let executable = selected.explicit ?? selected.system;
   const installRuntime = dependencies.installRuntime
-    ?? ((directory, selectedPlatform, selectedArch) => installPinnedAiMemoryRuntime(directory, {
-      platform: selectedPlatform, arch: selectedArch, fetcher: dependencies.fetcher, runCommand,
+    ?? ((directory, selectedPlatform, selectedArch, installSignal) => installPinnedAiMemoryRuntime(directory, {
+      platform: selectedPlatform, arch: selectedArch, fetcher: dependencies.fetcher, runCommand, signal: installSignal,
     }));
-  if (!executable) executable = await installRuntime(stateDirectory, platform, arch);
+  if (!executable) executable = await installRuntime(stateDirectory, platform, arch, signal);
+  throwIfAborted(signal);
 
-  let runVersion = await runCommand(executable, ["--version"], undefined, 5_000);
+  let runVersion = await runCommand(executable, ["--version"], undefined, 5_000, signal);
+  throwIfAborted(signal);
   let version = runVersion.exitCode === 0 ? parseVersion(runVersion.stdout) : undefined;
   if (version !== AI_MEMORY_PINNED_VERSION && !executableIsExplicit && selected.system) {
-    executable = await installRuntime(stateDirectory, platform, arch);
-    runVersion = await runCommand(executable, ["--version"], undefined, 5_000);
+    executable = await installRuntime(stateDirectory, platform, arch, signal);
+    throwIfAborted(signal);
+    runVersion = await runCommand(executable, ["--version"], undefined, 5_000, signal);
+    throwIfAborted(signal);
     version = runVersion.exitCode === 0 ? parseVersion(runVersion.stdout) : undefined;
   }
   if (runVersion.exitCode !== 0) throw new Error("ai_memory_version_check_failed");
@@ -604,25 +684,29 @@ export async function ensureAiMemoryProfile(
     config = readAiMemoryProfileConfig(profile);
   } catch (error) {
     if (!(dependencies.initialize && error instanceof Error && error.message === "ai_memory_config_missing")) throw error;
-    const initialized = await runCommand(executable, ["init", "--data-dir", profile.vaultPath, "--config", profile.configPath], undefined, 60_000);
+    const initialized = await runCommand(executable, ["init", "--data-dir", profile.vaultPath, "--config", profile.configPath], undefined, 60_000, signal);
+    throwIfAborted(signal);
     if (initialized.exitCode !== 0) throw new Error("ai_memory_init_failed");
     config = readAiMemoryProfileConfig(profile);
   }
 
   let actualProfile = profile;
   if (config.port === 0) {
-    const port = await (dependencies.allocatePort ?? allocatePort)(config.bindHost);
+    const port = await (dependencies.allocatePort ?? allocatePort)(config.bindHost, signal);
+    throwIfAborted(signal);
     actualProfile = { ...profile, endpoint: endpointAtPort(config.endpoint, port) };
     config = readAiMemoryProfileConfig(actualProfile);
   }
   const probe = dependencies.probe ?? defaultProbe;
   const startServer = dependencies.startServer ?? defaultStartServer;
   const inspectOwner = dependencies.inspectEndpointOwner ?? defaultInspectEndpointOwner;
-  const wait = dependencies.wait ?? ((milliseconds: number) => new Promise<void>((resolveWait) => setTimeout(resolveWait, milliseconds)));
-  const existingOwner = await inspectOwner(config);
+  const wait = dependencies.wait ?? waitWithSignal;
+  const existingOwner = await inspectOwner(config, undefined, signal);
+  throwIfAborted(signal);
   if (existingOwner === "foreign") throw new Error("ai_memory_endpoint_owner_mismatch");
   if (existingOwner === "owned") {
-    const existing = await probe(config, actualProfile, false);
+    const existing = await probe(config, actualProfile, false, signal);
+    throwIfAborted(signal);
     validateIdentity(existing, actualProfile, config);
     return { endpoint: config.endpoint, authStatus: "ready", version };
   }
@@ -631,21 +715,36 @@ export async function ensureAiMemoryProfile(
     "serve", "--transport", "http", "--bind", `${config.bindHost}:${config.port}`,
     "--data-dir", config.dataDirectory, "--config", config.configPath,
   ];
-  const processId = await startServer(executable, args);
+  const processId = await startServer(executable, args, signal);
+  if (signal?.aborted) {
+    await (dependencies.stopServer ?? stopServerProcess)(processId);
+    throwIfAborted(signal);
+  }
+  const stopStartedServer = () => { void Promise.resolve((dependencies.stopServer ?? stopServerProcess)(processId)).catch(() => undefined); };
+  signal?.addEventListener("abort", stopStartedServer, { once: true });
   const retries = Math.max(1, Math.min(60, dependencies.retries ?? DEFAULT_STARTUP_RETRIES));
   const delay = Math.max(25, Math.min(2_000, dependencies.startupDelayMs ?? DEFAULT_STARTUP_DELAY_MS));
-  for (let attempt = 0; attempt < retries; attempt += 1) {
-    await wait(delay);
-    const owner = await inspectOwner(config, processId);
-    if (owner === "foreign") throw new Error("ai_memory_endpoint_owner_mismatch");
-    if (owner === "absent") continue;
-    try {
-      const identity = await probe(config, actualProfile, true);
-      validateIdentity(identity, actualProfile, config);
-      return { endpoint: config.endpoint, authStatus: "ready", version };
-    } catch (error) {
-      if (!isUnreachable(error)) throw error;
+  try {
+    throwIfAborted(signal);
+    for (let attempt = 0; attempt < retries; attempt += 1) {
+      await wait(delay, signal);
+      throwIfAborted(signal);
+      const owner = await inspectOwner(config, processId, signal);
+      throwIfAborted(signal);
+      if (owner === "foreign") throw new Error("ai_memory_endpoint_owner_mismatch");
+      if (owner === "absent") continue;
+      try {
+        const identity = await probe(config, actualProfile, true, signal);
+        throwIfAborted(signal);
+        validateIdentity(identity, actualProfile, config);
+        return { endpoint: config.endpoint, authStatus: "ready", version };
+      } catch (error) {
+        throwIfAborted(signal);
+        if (!isUnreachable(error)) throw error;
+      }
     }
+    throw new Error("ai_memory_server_unavailable");
+  } finally {
+    signal?.removeEventListener("abort", stopStartedServer);
   }
-  throw new Error("ai_memory_server_unavailable");
 }

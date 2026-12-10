@@ -2,7 +2,9 @@
 
 Tyrant is a local MCP orchestrator for coding agents. It applies its Matt Pocock inspired workflow, routes specialist skills, and can add project context from AI-Memory and Graphify. Tyrant does not make model requests itself.
 
-## Tyrant 0.1.2
+## Tyrant 0.1.3
+
+Version 0.1.3 hardens task retention, skill evidence, provider deadlines, handoff recovery, updates, secret redaction, release inputs, and routing. See the detailed changes below.
 
 Version 0.1.2 adds Linux x64 support and updates the install and update flows so each one refreshes the latest stable AI-Memory runtime, Graphify package, `uv`, and supported skills from their upstream repositories. The installers verify release and runtime SHA-256 digests, install Bun and Tyrant dependencies in user-owned locations when needed, and keep provider setup warnings advisory.
 
@@ -110,9 +112,23 @@ Delete the previewed records by adding `--execute`. Use `--older-than-days <days
 tyrant cleanup --older-than-days 30 --execute
 tyrant cleanup --all
 tyrant cleanup --all --execute
+tyrant cleanup --all --include-active --older-than-days 90 --execute
 ```
 
-The all-project cleanup is explicit and also has a dry-run preview by default.
+Cleanup previews by default and removes only tasks older than 90 days that are completed and synced. `--all` selects all projects while keeping the same age and lifecycle safeguards. `--include-active` explicitly opts into deleting old unfinished tasks; add `--execute` to perform any deletion. Expired replay records are pruned separately after seven days and may be reclaimed even when no task qualifies. The replay retention period can be set with `TYRANT_REPLAY_RETENTION_DAYS` (1–365 days).
+
+## Version 0.1.3 changes
+
+- Replay responses have a 1,000-record per-project quota, a 20,000-record global safety cap, and a seven-day retention period. Durable provider-operation identities remain separate from that expiring response cache. Prepare, finish, and explicit memory-sync request IDs are reserved durably; an interrupted provider operation is reported as pending or uncertain so Tyrant does not blindly repeat it. Check the task and provider state before starting a deliberate retry with a new request ID.
+- Cleanup keeps unfinished, blocked, unsynced, and unclaimed handoff tasks by default. It rechecks eligibility during deletion and can prune expired replay rows even if no task qualifies.
+- Skill-injection evidence is based on complete skill bodies present in the final host context. Omitted skills do not count as injected, and MCP error or malformed responses do not count as successful event writes.
+- Graphify refresh is skipped for prompts that do not require code context. Code-context prompts use a source fingerprint, verified graph cache, cross-process refresh lock, and cancellation through provider and runtime setup work. A canceled preflight stops a newly started AI-Memory server. Set `TYRANT_PREFLIGHT_BUDGET_MS` from 1000 to 30000; the default is 5000 milliseconds. A pinned Graphify 0.9.129 benchmark on Linux x64 measured a synthetic 33-file, 14,656-byte project at 826 ms cold p50 / 2,529 ms cold p95 and 227 / 322 ms warm; a synthetic 1,001-file, 460,498-byte project measured 4,537 / 6,068 ms cold and 476 / 513 ms warm. Cold means refresh plus query; warm means verified-cache query. The benchmark used 3 cold and 10 warm runs on an Intel Xeon Platinum 8573C host with 5 logical CPUs and 35.7 GB RAM. The large fixture's cold p95 exceeds the default budget, so first-time code context on a similar project may return a deadline advisory while the prompt remains available. Reproduce with `TYRANT_GRAPHIFY_BIN=<pinned Graphify path> bun run scripts/benchmark-graphify.ts`.
+- Re-running `tyrant update` at the current Tyrant version still reconciles managed runtimes, integrations, and registered projects. It prepares a complete sibling release generation, validates refreshed skills and runtime pins, builds integrations, then switches `current.txt` in one atomic replacement. Failed refresh keeps the prior generation active; earlier generations stay on disk so already-running host processes can finish using them.
+- AI-Memory proxy results are redacted by sensitive field name as well as common credential patterns, with bounds on depth and output size. Redaction remains best-effort.
+- Stable release builds verify committed skill and runtime pins and include an input provenance file instead of fetching floating upstream snapshots during packaging.
+- Routing uses clause-scoped rules for negation, mixed intents, read-only requests, security guidance, and full audits.
+
+If an external handoff claim is interrupted or AI-Memory reports `consumed_by_hook` without identifying the receiver, Tyrant preserves the local checkpoint, marks claim status uncertain, and avoids a second claim attempt. The current AI-Memory handoff-list API exposes only open handoffs and does not identify a receiver after a handoff is consumed, so automatic reconciliation is unavailable. After checking the provider, call `tyrant_resolve_memory_handoff` with the provider evidence: choose `claim_confirmed` and identify the local receiver task, or choose `claim_not_consumed` to authorize one new claim attempt. Tyrant records the resolution and rejects mismatched or repeated resolutions; it does not query or infer a receiver the provider cannot identify.
 
 ## Version 0.1.2 changes
 
@@ -121,7 +137,7 @@ The all-project cleanup is explicit and also has a dry-run preview by default.
 - Install and `tyrant update` refresh the latest stable AI-Memory, Graphify, `uv`, and supported upstream skills with digest and source integrity checks.
 - Missing provider context, skill files, or provider setup no longer blocks prompts or user-directed work. Host hook failures continue the prompt and add a warning when possible.
 - `tyrant status` reports component versions; `tyrant bootstrap` can retry managed provider runtime setup.
-- `tyrant cleanup` previews aged task state before deletion, with current-project and explicit all-project scopes.
+- `tyrant cleanup` previews aged completed and synced task state before deletion, with current-project and explicit all-project scopes. Active work is retained unless `--include-active` is supplied.
 - Graphify `graphify-out/` output is excluded locally without changing the project's `.gitignore`.
 - Documentation describes the plaintext SQLite task state and the cleanup controls.
 

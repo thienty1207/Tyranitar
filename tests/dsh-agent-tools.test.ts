@@ -163,7 +163,8 @@ test("DSH-visible tyrant_list_skills executes against Tyrant's real local MCP se
   });
   try {
     expect(handle.toolNames).toContain("tyrant_prepare_task");
-    expect(handle.toolNames).toHaveLength(36);
+    expect(handle.toolNames).toHaveLength(37);
+    expect(handle.toolNames).toContain("tyrant_resolve_memory_handoff");
     for (const upstream of AI_MEMORY_UPSTREAM_TOOLS) {
       expect(handle.toolNames).toContain(`tyrant_${upstream.name}`);
       expect(scope.definitions.get(`tyrant_${upstream.name}`)?.parameters).toEqual(upstream.inputSchema);
