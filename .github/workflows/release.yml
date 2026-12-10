@@ -34,7 +34,21 @@ jobs:
         run: bun run typecheck
 
       - name: Run unit and integration tests
-        run: bun run test
+        shell: pwsh
+        run: |
+          bun run test *> test-output.txt
+          $testExit = $LASTEXITCODE
+          $lines = @(Get-Content test-output.txt)
+          $lines | ForEach-Object { Write-Host $_ }
+          if ($testExit -ne 0) {
+            for ($i = 0; $i -lt $lines.Count; $i++) {
+              if ($lines[$i] -match '^\(fail\)') {
+                $start = [Math]::Max(0, $i - 20)
+                Write-Error (($lines[$start..$i]) -join "`n") -ErrorAction Continue
+              }
+            }
+            exit $testExit
+          }
 
       - name: Verify PowerShell installer contract
         shell: pwsh
