@@ -84,7 +84,16 @@ test("prints the installed release version in a copyable CLI format", async () =
   const f = await fixture("version-command");
   const { deps, output } = dependencies(f);
   expect(await runTyrantCli(["--version"], deps)).toBe(0);
-  expect(output.join("")).toBe("tyrant 0.1.5\n");
+  expect(output.join("")).toBe("tyrant 0.1.6\n");
+});
+
+test("bootstrap reports safe filesystem error codes without disclosing paths", async () => {
+  const f = await fixture("bootstrap-diagnostic");
+  const error = Object.assign(new Error("EACCES: denied at synthetic-secret-path"), { code: "EACCES" });
+  const { deps, output } = dependencies(f, { installAiMemoryRuntime: async () => { throw error; } });
+  expect(await runTyrantCli(["bootstrap"], deps)).toBe(0);
+  expect(JSON.parse(output.join("")).ai_memory).toEqual({ status: "unavailable", error: "filesystem_eacces" });
+  expect(output.join("")).not.toContain("synthetic-secret-path");
 });
 
 test("setup without a vault path uses the current directory label and switches future project default", async () => {

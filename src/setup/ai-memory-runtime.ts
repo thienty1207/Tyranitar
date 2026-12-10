@@ -253,18 +253,48 @@ export async function installPinnedAiMemoryRuntime(
   await mkdir(runtimeRoot, { recursive: true });
   const staging = await mkdtemp(join(runtimeRoot, `.install-${randomUUID()}-`));
   try {
-    let response: Response;
-    try {
-      response = await (options.fetcher ?? fetch)(asset.url, { signal: timedSignal(options.signal, 60_000), redirect: "follow" });
-    } catch {
-      throwIfAborted(options.signal);
-      throw new Error("ai_memory_download_failed");
+    let archive: Uint8Array | undefined;
+    let downloadError = "ai_memory_download_failed";
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        const response = await (options.fetcher ?? fetch)(asset.url, { signal: timedSignal(options.signal, 60_000), redirect: "follow" });
+        throwIfAborted(options.signal);
+        if (!response.ok) {
+          if (response.status < 500 && response.status !== 408 && response.status !== 429) throw new Error(`ai_memory_download_http_${response.status}`);
+          throw new Error("ai_memory_download_failed");
+        }
+        const length = Number(response.headers.get("content-length") ?? 0);
+        if (length > AI_MEMORY_MAX_ARCHIVE_BYTES) throw new Error("ai_memory_archive_too_large");
+        archive = new Uint8Array(await response.arrayBuffer());
+        break;
+      } catch (error) {
+        throwIfAborted(options.signal);
+        if (error instanceof Error && error.message === "ai_memory_archive_too_large") throw error;
+        if (error instanceof Error && /^ai_memory_download_http_\d{3}$/.test(error.message)) {
+          downloadError = error.message;
+          break;
+        }
+      }
     }
-    throwIfAborted(options.signal);
-    if (!response.ok) throw new Error("ai_memory_download_failed");
-    const length = Number(response.headers.get("content-length") ?? 0);
-    if (length > AI_MEMORY_MAX_ARCHIVE_BYTES) throw new Error("ai_memory_archive_too_large");
-    const archive = new Uint8Array(await response.arrayBuffer());
+    if (!archive && platform === "win32" && (!options.fetcher || options.runCommand)) {
+      const fallbackPath = join(staging, "fallback-download.zip");
+      const fallbackEnv = { ...sanitizedRuntimeEnvironment(process.env), TYRANT_AI_MEMORY_DOWNLOAD_URL: asset.url, TYRANT_AI_MEMORY_DOWNLOAD_PATH: fallbackPath };
+      const script = "$ErrorActionPreference='Stop'; Invoke-WebRequest -UseBasicParsing -Uri $env:TYRANT_AI_MEMORY_DOWNLOAD_URL -OutFile $env:TYRANT_AI_MEMORY_DOWNLOAD_PATH -TimeoutSec 60";
+      try {
+        const result = await (options.runCommand ?? defaultRunCommand)("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], fallbackEnv, 65_000, options.signal);
+        throwIfAborted(options.signal);
+        if (result.exitCode === 0) {
+          const info = await lstat(fallbackPath);
+          if (!info.isFile() || info.isSymbolicLink()) throw new Error("ai_memory_download_failed");
+          if (info.size > AI_MEMORY_MAX_ARCHIVE_BYTES) throw new Error("ai_memory_archive_too_large");
+          archive = new Uint8Array(await readFile(fallbackPath));
+        }
+      } catch (error) {
+        throwIfAborted(options.signal);
+        if (error instanceof Error && error.message === "ai_memory_archive_too_large") throw error;
+      }
+    }
+    if (!archive) throw new Error(downloadError);
     throwIfAborted(options.signal);
     if (archive.length > AI_MEMORY_MAX_ARCHIVE_BYTES) throw new Error("ai_memory_archive_too_large");
     const archiveSha256 = createHash("sha256").update(archive).digest("hex");

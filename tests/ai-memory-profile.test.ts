@@ -360,6 +360,56 @@ test("pinned AI-Memory downloader rejects an archive that does not match the rel
   }
 });
 
+test("AI-Memory retries interrupted download bodies and reports persistent failures safely", async () => {
+  if (!runtimeApi) throw new Error("runtime_module_missing");
+  const f = await fixture();
+  let attempts = 0;
+  try {
+    const failingBody = () => new Response(new ReadableStream({ start(controller) { controller.error(new Error("synthetic private detail")); } }));
+    await expect(runtimeApi.installPinnedAiMemoryRuntime(f.stateDirectory, {
+      platform: "win32", arch: "x64", fetcher: async () => { attempts += 1; return failingBody(); },
+    })).rejects.toThrow("ai_memory_download_failed");
+    expect(attempts).toBe(3);
+    attempts = 0;
+    await expect(runtimeApi.installPinnedAiMemoryRuntime(f.stateDirectory, {
+      platform: "win32", arch: "x64", fetcher: async () => {
+        attempts += 1;
+        return attempts === 1 ? failingBody() : new Response("downloaded but wrong checksum");
+      },
+    })).rejects.toThrow("ai_memory_checksum_mismatch");
+    expect(attempts).toBe(2);
+    attempts = 0;
+    await expect(runtimeApi.installPinnedAiMemoryRuntime(f.stateDirectory, {
+      platform: "win32", arch: "x64", fetcher: async () => { attempts += 1; return new Response("denied", { status: 403 }); },
+    })).rejects.toThrow("ai_memory_download_http_403");
+    expect(attempts).toBe(1);
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
+test("Windows retries with PowerShell and still checks the archive digest", async () => {
+  if (!runtimeApi) throw new Error("runtime_module_missing");
+  const f = await fixture();
+  let attempts = 0;
+  let fallbackCalls = 0;
+  try {
+    await expect(runtimeApi.installPinnedAiMemoryRuntime(f.stateDirectory, {
+      platform: "win32", arch: "x64",
+      fetcher: async () => { attempts += 1; throw new Error("synthetic network error"); },
+      runCommand: async (command, args, env) => {
+        fallbackCalls += 1;
+        expect(command).toBe("powershell.exe");
+        expect(args.join(" ")).toContain("Invoke-WebRequest");
+        expect(env?.TYRANT_AI_MEMORY_DOWNLOAD_URL).toStartWith("https://github.com/akitaonrails/ai-memory/releases/");
+        await writeFile(env!.TYRANT_AI_MEMORY_DOWNLOAD_PATH!, "tampered archive");
+        return { exitCode: 0, stdout: "" };
+      },
+    })).rejects.toThrow("ai_memory_checksum_mismatch");
+    expect(attempts).toBe(3);
+    expect(fallbackCalls).toBe(1);
+    expect(await Bun.file(join(f.stateDirectory, "runtimes", "ai-memory", pinnedMemoryVersion, "ai-memory.exe")).exists()).toBe(false);
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
 test("AI-Memory extraction command expands and copies only the expected executable", () => {
   expect(runtimeApi?.buildAiMemoryExtractionCommand).toBeDefined();
   if (!runtimeApi) return;

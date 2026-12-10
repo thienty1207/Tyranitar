@@ -47,6 +47,7 @@ export type TyrantCliDependencies = {
   stateDirectory?: string;
   env?: Record<string, string | undefined>;
   ensureAiMemory?: typeof ensureAiMemoryProfile;
+  installAiMemoryRuntime?: typeof installPinnedAiMemoryRuntime;
   ensureGraphify?: typeof ensureGraphifyRuntime;
   ensureDshPlugin?: typeof ensureDshPlugin;
   updateTyrant?: typeof updateTyrant;
@@ -72,7 +73,10 @@ function output(dependencies: TyrantCliDependencies, stream: "stdout" | "stderr"
 function safeError(error: unknown): string {
   if (!(error instanceof Error)) return "operation_failed";
   const message = error.message.trim();
-  return /^[a-z0-9_]{1,100}$/i.test(message) ? message : "operation_failed";
+  if (/^[a-z0-9_]{1,100}$/i.test(message)) return message;
+  const code = (error as NodeJS.ErrnoException).code;
+  const safeCodes = new Set(["EACCES", "EPERM", "ENOSPC", "ENOENT", "EBUSY", "EMFILE", "ENOTDIR", "EEXIST", "EROFS"]);
+  return typeof code === "string" && safeCodes.has(code) ? `filesystem_${code.toLowerCase()}` : "operation_failed";
 }
 
 function parseArgs(args: string[], allowedFlags: Set<string>): ParsedArgs {
@@ -136,7 +140,7 @@ async function bootstrapComponents(dependencies: TyrantCliDependencies): Promise
   let aiMemory: Record<string, unknown>;
   try {
     const stateDirectory = dependencies.stateDirectory ?? getTyrantUserDirectory(env, process.platform);
-    const executable = await installPinnedAiMemoryRuntime(stateDirectory, { platform: process.platform, arch: process.arch });
+    const executable = await (dependencies.installAiMemoryRuntime ?? installPinnedAiMemoryRuntime)(stateDirectory, { platform: process.platform, arch: process.arch });
     aiMemory = { status: "ready", version: AI_MEMORY_PINNED_VERSION, executable };
   } catch (error) { aiMemory = { status: "unavailable", error: safeError(error) }; }
   output(dependencies, "stdout", {
