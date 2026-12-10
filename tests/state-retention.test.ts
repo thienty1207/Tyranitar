@@ -63,6 +63,7 @@ test("a noisy project's recent replay rows do not consume another project's allo
     for (let index = 0; index < 999; index += 1) {
       fill.run("fixture", `recent-${index}`, "hash", "{}", FIXED_NOW.toISOString(), f.a.projectId);
     }
+    fill.finalize();
     db.close();
 
     try {

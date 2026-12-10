@@ -43,7 +43,7 @@ function refreshRunner(failAt?: string) {
   const roots = new Set<string>();
   const runner = async (root: string, args: string[]) => {
     roots.add(root);
-    const command = args.join(" ");
+    const command = args.join(" ").replaceAll("\\", "/");
     if (command.endsWith("refresh-runtime-manifest.ts")) {
       if (failAt === "runtime_refresh") return { status: "unavailable" as const, stdout: "" };
       await writeFile(join(root, "vendor", "upstream-runtimes.json"), "new-runtime\n");
