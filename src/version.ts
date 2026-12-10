@@ -1,1 +1,1 @@
-export const TYRANT_VERSION = "0.1.4";
+export const TYRANT_VERSION = "0.1.5";

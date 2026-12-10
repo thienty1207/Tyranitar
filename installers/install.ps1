@@ -91,6 +91,16 @@ function Test-TyrantPathWithin([string]$Parent, [string]$Child) {
   return $target.StartsWith($base, [StringComparison]::OrdinalIgnoreCase)
 }
 
+function Test-TyrantEquivalentShim([string]$Source, [string]$Destination) {
+  foreach ($path in @($Source, $Destination)) {
+    $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -gt 65536) { return $false }
+  }
+  $sourceText = [IO.File]::ReadAllText($Source).Replace("`r`n", "`n")
+  $destinationText = [IO.File]::ReadAllText($Destination).Replace("`r`n", "`n")
+  return [string]::Equals($sourceText, $destinationText, [StringComparison]::Ordinal)
+}
+
 function Read-TyrantVersionManifest([string]$Root, [string]$ExpectedVersion) {
   $fullRoot = [IO.Path]::GetFullPath($Root)
   $versionsPath = Join-Path $InstallRoot 'versions'
@@ -228,7 +238,7 @@ function Invoke-TyrantInstall {
     if (Test-Path -LiteralPath $shimDestination) {
       $sourceHash = (Get-FileHash -LiteralPath $shimSource -Algorithm SHA256).Hash
       $installedHash = (Get-FileHash -LiteralPath $shimDestination -Algorithm SHA256).Hash
-      if ($sourceHash -cne $installedHash) { throw 'command_shim_conflict' }
+      if ($sourceHash -cne $installedHash -and -not (Test-TyrantEquivalentShim $shimSource $shimDestination)) { throw 'command_shim_conflict' }
     } else {
       Copy-Item -LiteralPath $shimSource -Destination $shimDestination
     }

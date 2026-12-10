@@ -48,6 +48,13 @@ try {
   Assert-Equal ((Get-Content -LiteralPath (Join-Path $installerRoot 'current.txt') -Raw).Trim()) ([IO.Path]::GetFullPath($newRoot)) 'atomic generation pointer replacement'
   Assert-Equal (Test-Path -LiteralPath $oldRoot -PathType Container) $true 'prior generation retained for running readers'
   Assert-Equal ((Get-ChildItem -LiteralPath $installerRoot -Filter '*.bak' -File).Count) 0 'activation backup cleanup'
+  $shimUnix = Join-Path $installerRoot 'shim-unix.cmd'
+  $shimWindows = Join-Path $installerRoot 'shim-windows.cmd'
+  [IO.File]::WriteAllText($shimUnix, "@echo off`necho Tyrant`n")
+  [IO.File]::WriteAllText($shimWindows, "@echo off`r`necho Tyrant`r`n")
+  Assert-Equal (Test-TyrantEquivalentShim $shimUnix $shimWindows) $true 'matching shim with Windows line endings'
+  [IO.File]::WriteAllText($shimWindows, "@echo off`r`necho user-modified`r`n")
+  Assert-Equal (Test-TyrantEquivalentShim $shimUnix $shimWindows) $false 'modified shim is not equivalent'
 } finally {
   Remove-Item -LiteralPath $installerRoot -Recurse -Force -ErrorAction SilentlyContinue
 }

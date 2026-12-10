@@ -2,6 +2,10 @@
 
 Tyrant is a local MCP orchestrator for coding agents. It applies its Matt Pocock inspired workflow, routes specialist skills, and can add project context from AI-Memory and Graphify. Tyrant does not make model requests itself.
 
+## Tyrant 0.1.5
+
+Version 0.1.5 fixes Windows installation and upgrade when an existing Tyrant command shim uses Windows line endings. An actually modified shim is still preserved and reported as a conflict.
+
 ## Tyrant 0.1.4
 
 Version 0.1.4 fixes Linux AI-Memory installation for upstream archives containing the standard `./` path prefix. Users on 0.1.3 can receive this fix by running `tyrant update`.

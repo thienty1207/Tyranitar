@@ -1,6 +1,6 @@
 {
   "name": "tyrant-engine",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "private": true,
   "main": "./integrations/dsh/index.js",
   "bin": { "tyrant": "./src/cli.ts" },
